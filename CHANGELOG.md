@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-28
+### Added
+- **Target-picker overlay:** Playing a targeted spell, Soldier/Relic with an enters-play target, or activating an ability on a battlefield permanent opens a picker listing only engine-legal targets/modes (legal_actions). Works with touch, mouse, and D-pad/arrows + A/Enter; B/Esc cancels. Board permanents that are valid targets are outlined in red.
+- **On-screen numpad for LAN IP entry:** 4x4 numpad (digits, dot, delete, clear, connect) on the LAN lobby for phones and Android TV, navigable by touch, mouse, and controller/D-pad.
+- **Card-travel splines & particle bursts:** Quadratic Bezier travel animations for attacks, spells, summons, and draws, plus deterministic particle bursts for attacks, spells, summons, and destruction, layered over the board.
+- **Tutorial / hint overlay:** 9-step "How to Play" shown on first launch (remembered in the profile) and reopenable from the main menu; each step has a simple line and an optional deeper rule.
+- **Arena-style board polish:** Hover/zoom card preview with art, rules, and supply cap; Auto-Pass toggle that passes only when passing is the only legal action (never skips combat/discard decisions); clear phase indicator strip showing the current phase, whose turn it is, priority, and stack size.
+
 ## [0.6.0] - 2026-12-28
 ### Added
 - **LAN Multiplayer Lobby & Live Transport (`fcg-net::transport`, `fcg-client::lan_session`):** Real same-network UDP broadcast discovery (`41900`) + non-blocking TCP P2P host/guest sessions (`41901`) on Android and Windows, with strict `VersionIdentity` handshake. Incompatible peers remain visible in the lobby greyed out with their version label and exact mismatch reason.

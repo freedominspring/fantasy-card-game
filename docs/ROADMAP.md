@@ -47,3 +47,10 @@
 - Build Deck Builder, Booster Pack Opener, Campaign Map, and LAN Duel/Trade Lobby screens with full Touch, Gamepad, and Mouse & Keyboard support.
 - Package signed **Windows x86_64 `.exe`** and **Android `.apk`** (with Leanback Android TV manifest & banner) via GitHub Actions.
 - Balance pass on outlier cards flagged by the 5-faction round-robin and randomized starter-deck self-play reports.
+
+### v0.7.0 (Completed — 2026-12-28)
+- [x] Target-picker overlay (touch / gamepad / mouse)
+- [x] On-screen numpad for LAN IP entry (phone & TV)
+- [x] Card-travel splines and particle effects
+- [x] Tutorial / hint overlay for new players
+- [x] Hover/zoom preview, Auto-Pass toggle, phase indicator

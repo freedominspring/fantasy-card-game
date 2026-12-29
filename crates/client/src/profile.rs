@@ -27,6 +27,9 @@ pub struct PlayerProfile {
     pub pity: PityState,
     pub trade_ledger: TradeLedger,
     pub active_deck: Vec<String>,
+    /// Set once the new-player tutorial has been closed.
+    #[serde(default)]
+    pub tutorial_seen: bool,
 }
 
 impl PlayerProfile {
@@ -46,6 +49,7 @@ impl PlayerProfile {
             pity: PityState::default(),
             trade_ledger: TradeLedger::default(),
             active_deck: starter.card_ids,
+            tutorial_seen: false,
         }
     }
 

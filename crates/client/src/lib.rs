@@ -17,6 +17,7 @@ pub mod input;
 pub mod lan_session;
 pub mod layout;
 pub mod platform;
+pub mod polish;
 pub mod profile;
 pub mod screens;
 
