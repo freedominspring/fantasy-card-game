@@ -1,0 +1,57 @@
+name: CI & Cross-Platform Release (Windows + Android)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check-and-test:
+    name: Format, Clippy & Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run full test suite (including 1,000-card coverage)
+        run: cargo test --workspace
+
+  build-windows:
+    name: Build Windows x86_64 Release
+    needs: check-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build Windows CLI & client library
+        run: cargo build --workspace --release --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fantasy-card-game-windows-x86_64
+          path: target/x86_64-pc-windows-msvc/release/fcg-cli.exe
+
+  build-android-core:
+    name: Cross-Compile Android aarch64 Library
+    needs: check-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Verify Android aarch64 check for shared crates
+        run: cargo check -p fcg-core -p fcg-progression -p fcg-ai -p fcg-net -p fcg-client --target aarch64-linux-android
