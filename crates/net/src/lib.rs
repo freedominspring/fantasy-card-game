@@ -3,10 +3,12 @@
 //! Architecture (per design spec):
 //! - **Discovery:** Host advertises via Android NSD (DNS-SD / mDNS) on shared Wi-Fi,
 //!   with UDP broadcast (`DiscoveryBeacon`), QR code, and manual IP fallbacks, plus
-//!   Android Wi-Fi Direct when no router is available.
-//! - **Pairing & Verification:** Both phones confirm a 6-digit pairing code, verify
-//!   matching rules/card-data SHA-256 hashes, and commit SHA-256 deck hashes + random
-//!   shuffle nonces before revealing decks.
+//!   Android Wi-Fi Direct when no router is available. Peers on other versions are still
+//!   shown in the discovery list, greyed out with their version label.
+//! - **Strict Version Handshake:** Before deck commitment or trading, both peers exchange
+//!   `VersionIdentity` (`game_semver`, `protocol_version`, `card_data_sha256`, and
+//!   `rules_engine_hash`). If any field differs, the match or trade is refused and both
+//!   devices display a clear version-mismatch message pointing to the Releases page.
 //! - **Host-Authoritative Play:** The host runs `fcg-core::GameState` as the single
 //!   authority, validates every `SubmitAction`, broadcasts only permitted hidden-info
 //!   views (`PlayerView`), saves state after every action (2-minute reconnect window),
@@ -21,13 +23,27 @@ use fcg_core::state::{
 use fcg_progression::collection::CardInstance;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 /// Default LAN discovery UDP port and TCP match port.
 pub const DISCOVERY_UDP_PORT: u16 = 41_900;
 pub const MATCH_TCP_PORT: u16 = 41_901;
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const RECONNECT_TIMEOUT_SECS: u64 = 120;
+pub const GAME_SEMVER: &str = env!("CARGO_PKG_VERSION");
+pub const RELEASES_URL: &str = "https://github.com/freedominspring/fantasy-card-game/releases";
+
+fn sha256_hex(chunks: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for c in chunks {
+        hasher.update(c);
+    }
+    let mut hex = String::with_capacity(64);
+    for b in hasher.finalize() {
+        let _ = write!(hex, "{:02x}", b);
+    }
+    hex
+}
 
 /// Compute a canonical SHA-256 hex digest of a 40-card deck + shuffle nonce.
 pub fn compute_deck_commitment(deck_card_ids: &[String], shuffle_nonce: &str) -> String {
@@ -44,28 +60,165 @@ pub fn compute_deck_commitment(deck_card_ids: &[String], shuffle_nonce: &str) ->
     hex
 }
 
-/// Compute a SHA-256 hex digest of the card database JSON so both peers prove
-/// they are running the exact same card definitions and rules version.
+/// Compute the canonical SHA-256 hex digest of `cards.json`.
+pub fn compute_card_data_sha256(cards_json: &str) -> String {
+    sha256_hex(&[cards_json.as_bytes()])
+}
+
+/// Compute a deterministic rules-engine build hash tying together the engine version
+/// and protocol version so engine rule changes never silently desync LAN peers.
+pub fn compute_rules_engine_hash() -> String {
+    sha256_hex(&[
+        b"fcg-core:",
+        env!("CARGO_PKG_VERSION").as_bytes(),
+        b":proto:",
+        &PROTOCOL_VERSION.to_le_bytes(),
+    ])
+}
+
+/// Legacy helper kept for audit log hashing: SHA-256 over protocol version + payload.
 pub fn compute_rules_hash(cards_json: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(PROTOCOL_VERSION.to_le_bytes());
-    hasher.update(cards_json.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in hasher.finalize() {
-        let _ = write!(hex, "{:02x}", b);
+    sha256_hex(&[&PROTOCOL_VERSION.to_le_bytes(), cards_json.as_bytes()])
+}
+
+/// Full version fingerprint exchanged in every LAN discovery beacon and pairing handshake.
+/// Both peers must match on ALL four fields before starting a duel or trade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionIdentity {
+    pub game_semver: String,
+    pub protocol_version: u16,
+    pub card_data_sha256: String,
+    pub rules_engine_hash: String,
+}
+
+impl VersionIdentity {
+    /// Build the local device's `VersionIdentity` from its canonical `cards.json`.
+    pub fn current(cards_json: &str) -> Self {
+        Self {
+            game_semver: GAME_SEMVER.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            card_data_sha256: compute_card_data_sha256(cards_json),
+            rules_engine_hash: compute_rules_engine_hash(),
+        }
     }
-    hex
+}
+
+/// Specific field(s) that differed during the LAN version handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VersionMismatchField {
+    GameSemver,
+    ProtocolVersion,
+    CardDataHash,
+    RulesEngineHash,
+}
+
+/// Detailed version mismatch error shown on both devices when a peer runs a different version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionMismatch {
+    pub local: VersionIdentity,
+    pub remote: VersionIdentity,
+    pub mismatches: Vec<VersionMismatchField>,
+}
+
+impl VersionMismatch {
+    /// Clear, user-facing message shown on both devices, including a Releases page hint.
+    pub fn user_message(&self) -> String {
+        let mut msg = format!(
+            "Version mismatch: you have v{}, opponent has v{} — both players need the same version.",
+            self.local.game_semver, self.remote.game_semver
+        );
+        if !self.mismatches.contains(&VersionMismatchField::GameSemver) {
+            msg.push_str(" (Card data, protocol, or rules-engine build differs.)");
+        }
+        msg.push_str(&format!(
+            " Download the latest matching release at {}",
+            RELEASES_URL
+        ));
+        msg
+    }
+}
+
+impl fmt::Display for VersionMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.user_message())
+    }
+}
+
+impl std::error::Error for VersionMismatch {}
+
+/// Verify that two LAN peers share the exact same game semver, protocol version,
+/// card-data SHA-256, and rules-engine build hash. Refuses to start a match or trade if any differ.
+pub fn verify_peer_version(
+    local: &VersionIdentity,
+    remote: &VersionIdentity,
+) -> Result<(), VersionMismatch> {
+    let mut mismatches = Vec::new();
+    if local.game_semver != remote.game_semver {
+        mismatches.push(VersionMismatchField::GameSemver);
+    }
+    if local.protocol_version != remote.protocol_version {
+        mismatches.push(VersionMismatchField::ProtocolVersion);
+    }
+    if local.card_data_sha256 != remote.card_data_sha256 {
+        mismatches.push(VersionMismatchField::CardDataHash);
+    }
+    if local.rules_engine_hash != remote.rules_engine_hash {
+        mismatches.push(VersionMismatchField::RulesEngineHash);
+    }
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(VersionMismatch {
+            local: local.clone(),
+            remote: remote.clone(),
+            mismatches,
+        })
+    }
 }
 
 /// UDP broadcast / mDNS TXT record payload advertised by a hosting device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryBeacon {
-    pub protocol_version: u16,
+    pub version: VersionIdentity,
     pub host_device_id: String,
     pub host_display_name: String,
     pub tcp_port: u16,
-    pub rules_hash: String,
     pub mode: SessionMode,
+}
+
+/// Discovery list row rendered by the LAN lobby UI.
+/// Incompatible peers remain visible, greyed out with their version label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPeer {
+    pub beacon: DiscoveryBeacon,
+    pub compatible: bool,
+    pub greyed_out: bool,
+    pub version_label: String,
+    pub mismatch_reason: Option<String>,
+}
+
+/// Evaluate a discovered LAN beacon against the local device's `VersionIdentity`.
+pub fn evaluate_discovered_peer(
+    local: &VersionIdentity,
+    beacon: DiscoveryBeacon,
+) -> DiscoveredPeer {
+    let version_label = format!("v{}", beacon.version.game_semver);
+    match verify_peer_version(local, &beacon.version) {
+        Ok(()) => DiscoveredPeer {
+            beacon,
+            compatible: true,
+            greyed_out: false,
+            version_label,
+            mismatch_reason: None,
+        },
+        Err(err) => DiscoveredPeer {
+            beacon,
+            compatible: false,
+            greyed_out: true,
+            version_label,
+            mismatch_reason: Some(err.user_message()),
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,13 +290,18 @@ impl PlayerView {
 /// Top-level wire envelope sent over encrypted LAN TCP between host and guest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetMessage {
-    /// Step 1: Guest initiates pairing with its device ID & public key.
+    /// Step 1: Guest initiates pairing with its device ID, public key, and full version fingerprint.
     PairingHello {
-        protocol_version: u16,
+        version: VersionIdentity,
         device_id: String,
         display_name: String,
         public_key_hex: String,
-        rules_hash: String,
+    },
+    /// Step 1b: Host immediately rejects pairing if any version fingerprint field differs.
+    VersionMismatchRejected {
+        host_version: VersionIdentity,
+        guest_version: VersionIdentity,
+        reason: String,
     },
     /// Step 2: Both devices confirm the 6-digit pairing code shown on screen.
     PairingConfirm {
@@ -210,6 +368,24 @@ pub enum NetMessage {
     },
 }
 
+/// Host-side handshake gate: validates a guest's `PairingHello` before any
+/// deck commitment or trade can begin.
+pub fn validate_pairing_hello(
+    host_version: &VersionIdentity,
+    msg: &NetMessage,
+) -> Result<(), NetMessage> {
+    if let NetMessage::PairingHello { version, .. } = msg {
+        if let Err(err) = verify_peer_version(host_version, version) {
+            return Err(NetMessage::VersionMismatchRejected {
+                host_version: host_version.clone(),
+                guest_version: version.clone(),
+                reason: err.user_message(),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,12 +394,12 @@ mod tests {
 
     #[test]
     fn discovery_beacon_and_net_messages_roundtrip_json() {
+        let ver = VersionIdentity::current(r#"{"cards":[]}"#);
         let beacon = DiscoveryBeacon {
-            protocol_version: PROTOCOL_VERSION,
+            version: ver.clone(),
             host_device_id: "phone-tim".into(),
             host_display_name: "Tim".into(),
             tcp_port: MATCH_TCP_PORT,
-            rules_hash: compute_rules_hash(r#"{"cards":[]}"#),
             mode: SessionMode::Duel,
         };
         let encoded = serde_json::to_string(&beacon).unwrap();
@@ -232,11 +408,10 @@ mod tests {
 
         let msgs = vec![
             NetMessage::PairingHello {
-                protocol_version: PROTOCOL_VERSION,
+                version: ver.clone(),
                 device_id: "phone-guest".into(),
                 display_name: "Guest".into(),
                 public_key_hex: "deadbeef".into(),
-                rules_hash: beacon.rules_hash.clone(),
             },
             NetMessage::PairingConfirm {
                 six_digit_code: "482913".into(),
@@ -266,6 +441,90 @@ mod tests {
     }
 
     #[test]
+    fn version_handshake_accepts_identical_and_rejects_every_field_mismatch() {
+        let json = include_str!("../../../data/cards.json");
+        let local = VersionIdentity::current(json);
+
+        // 1. Exact match succeeds
+        assert!(verify_peer_version(&local, &local).is_ok());
+        let ok_hello = NetMessage::PairingHello {
+            version: local.clone(),
+            device_id: "guest".into(),
+            display_name: "Guest".into(),
+            public_key_hex: "aa".into(),
+        };
+        assert!(validate_pairing_hello(&local, &ok_hello).is_ok());
+
+        // 2. Game semver mismatch
+        let mut diff_semver = local.clone();
+        diff_semver.game_semver = "0.3.2".into();
+        let err = verify_peer_version(&local, &diff_semver).unwrap_err();
+        assert_eq!(err.mismatches, vec![VersionMismatchField::GameSemver]);
+        let msg = err.user_message();
+        assert!(msg.contains(&format!("v{}", local.game_semver)));
+        assert!(msg.contains("v0.3.2"));
+        assert!(msg.contains(RELEASES_URL));
+
+        // 3. Protocol version mismatch
+        let mut diff_proto = local.clone();
+        diff_proto.protocol_version += 1;
+        let err = verify_peer_version(&local, &diff_proto).unwrap_err();
+        assert_eq!(err.mismatches, vec![VersionMismatchField::ProtocolVersion]);
+
+        // 4. Card data SHA-256 mismatch
+        let mut diff_cards = local.clone();
+        diff_cards.card_data_sha256 = compute_card_data_sha256(r#"{"cards":["tampered"]}"#);
+        let err = verify_peer_version(&local, &diff_cards).unwrap_err();
+        assert_eq!(err.mismatches, vec![VersionMismatchField::CardDataHash]);
+
+        // 5. Rules engine build hash mismatch
+        let mut diff_rules = local.clone();
+        diff_rules.rules_engine_hash = "0000deadbeef".into();
+        let err = verify_peer_version(&local, &diff_rules).unwrap_err();
+        assert_eq!(err.mismatches, vec![VersionMismatchField::RulesEngineHash]);
+
+        // 6. PairingHello gate returns VersionMismatchRejected wire message
+        let bad_hello = NetMessage::PairingHello {
+            version: diff_semver.clone(),
+            device_id: "guest".into(),
+            display_name: "Guest".into(),
+            public_key_hex: "aa".into(),
+        };
+        let rej = validate_pairing_hello(&local, &bad_hello).unwrap_err();
+        assert!(matches!(rej, NetMessage::VersionMismatchRejected { .. }));
+
+        // 7. Discovery list still shows incompatible peer, greyed out with version label
+        let peer_ok = evaluate_discovered_peer(
+            &local,
+            DiscoveryBeacon {
+                version: local.clone(),
+                host_device_id: "h1".into(),
+                host_display_name: "Same".into(),
+                tcp_port: MATCH_TCP_PORT,
+                mode: SessionMode::Duel,
+            },
+        );
+        assert!(peer_ok.compatible && !peer_ok.greyed_out);
+
+        let peer_old = evaluate_discovered_peer(
+            &local,
+            DiscoveryBeacon {
+                version: diff_semver,
+                host_device_id: "h2".into(),
+                host_display_name: "OldPhone".into(),
+                tcp_port: MATCH_TCP_PORT,
+                mode: SessionMode::Trade,
+            },
+        );
+        assert!(!peer_old.compatible && peer_old.greyed_out);
+        assert_eq!(peer_old.version_label, "v0.3.2");
+        assert!(peer_old
+            .mismatch_reason
+            .unwrap()
+            .contains("Version mismatch"));
+    }
+
+    #[test]
     fn player_view_hides_opponent_hand_and_deck_contents() {
         let json = include_str!("../../../data/cards.json");
         let db = CardDatabase::from_json(json).unwrap();
@@ -278,7 +537,6 @@ mod tests {
         assert_eq!(view_p0.opp_hand_count, 6);
         assert_eq!(view_p0.opp_deck_count, 34);
 
-        // Verify JSON serialization works cleanly for StateUpdate
         let env = NetMessage::StateUpdate {
             view: Box::new(view_p0.clone()),
         };
@@ -299,8 +557,6 @@ mod tests {
 
     #[test]
     fn cross_play_deterministic_match_log_hash_is_identical() {
-        // Proves Windows and Android peers running the same seed + actions produce
-        // byte-for-byte identical action logs and SHA-256 audit digests.
         let json = include_str!("../../../data/cards.json");
         let db = CardDatabase::from_json(json).unwrap();
         let d0 = build_starter_deck(&db, Faction::Ember);

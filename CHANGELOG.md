@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-28
+### Added
+- **Fair Hard MCTS Balance Benchmark (`fcg-ai`):** Added AI-constructed mono & dual-faction deckbuilder (`deckbuilder.rs`), parallel 8-core round-robin runner (`sim.rs`), and CLI subcommands (`balance`, `pair-balance`, `starter-balance`).
+- **Strict LAN Same-Version Handshake (`fcg-net`):** Added `VersionIdentity` (`game_semver`, `protocol_version`, `card_data_sha256`, `rules_engine_hash`), `verify_peer_version`, `validate_pairing_hello`, `NetMessage::VersionMismatchRejected`, and `evaluate_discovered_peer` (greyed-out version labels in discovery) with unit tests covering match and every mismatch field.
+- **MIT License & Publisher Metadata:** Added root `LICENSE` (`Copyright (c) 2026 Melodium House`), updated workspace `Cargo.toml` (`license = "MIT"`, `authors = ["Melodium House"]`), updated `README.md` for the public repository with Download/Releases and License sections.
+- **Balance Report:** Added `docs/BALANCE.md` with full before/after tables, root causes, and all 56 tuned cards.
+
+### Changed
+- **Data-Driven Card Balance Pass (`data/cards.json`):** Tuned 56 cards (including 4 of Tim's cards `#0019`, `#0028`, `#0042`, `#0044` with numbers-only edits; names, concepts, mana curve, and 10.01-year supply economy preserved). 5-faction Hard MCTS constructed win rates converged from **25.0%–72.5%** to **48.3%–53.8%** (600 matches); 10 dual-faction pairs converged from **18.5%–83.3%** to **38.9%–63.0%**.
+- **Randomized Starter Deck Fairness (`fcg-progression/src/starter.rs`):** Tightened power band from `[24.0, 36.0]` to `[28.5, 33.5]`, added Attack-weighted combat power scoring, double-pip color-screw filtering for 2-faction starters, and bidirectional power nudging. Starter win-rate spread narrowed from **7.4%–90.7%** to **37.5%–62.5%** (median 50.0%, 10,000/10,000 structural tests passing).
+
 ## [0.3.0] - 2026-12-28
 ### Added
 - **MTG Arena-inspired engine UX API (`fcg-core/src/ux.rs`):** Auto-tap mana solver preview + `Action::UndoManaTap`, highlight queries (`playable_hand_indices`, `valid_targets_for_hand_card`, `legal_attackers`, `legal_blockers_for_attacker`), smart auto-pass with `PhaseStops` + `full_control`, bulk `Action::AttackWithAll` / `Action::NoBlocks`, `TurnTimerConfig`/`TurnTimerState` rope hook, and structured `GameEvent` animation stream.

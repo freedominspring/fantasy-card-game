@@ -22,9 +22,18 @@
 
 ---
 
+### `v0.4.0` — Data-Driven Balance Pass, MIT License & Strict LAN Version Handshake (`feat/balance-pass`)
+- Built fair AI-constructed deckbuilder (`fcg-ai/src/deckbuilder.rs`) and parallel 8-core round-robin runner (`sim.rs`).
+- Tuned 56 cards (including 4 of Tim's cards, numbers-only) so all 5 factions land at **48.3%–53.8%** across 600 Hard MCTS vs. Hard MCTS matches, while keeping `validate.py` (0 errors), exact mana curve, and 10.01-year supply economy intact. See `docs/BALANCE.md`.
+- Tightened randomized starter-deck power band to `[28.5, 33.5]` with combat-weighted scoring and double-pip color-screw protection, collapsing starter spread from 7.4%–90.7% to 37.5%–62.5% (median 50.0%, 10,000/10,000 passing).
+- Added strict same-version LAN multiplayer handshake (`VersionIdentity`: `game_semver`, `protocol_version`, `card_data_sha256`, `rules_engine_hash`) and greyed-out discovery status for incompatible peers.
+- Made repository public under the **MIT License** (`Copyright (c) 2026 Melodium House`).
+
+---
+
 ## Next Milestone
 
-### `v0.4.0` — Graphical Bevy Client, Windows `.exe` & Android `.apk`
+### `v0.5.0` — Graphical Bevy Client, Procedural SFX/Animations, Victory/Stats & Credits Screens, Windows `.exe` & Android `.apk`
 - Wire `fcg-client` to **Bevy** + `gilrs` rendering the `GameEvent` animation stream, 750×1050 framed WebP card art, hover/long-press card inspector, and animated stack/combat lanes.
 - Build Deck Builder, Booster Pack Opener, Campaign Map, and LAN Duel/Trade Lobby screens with full Touch, Gamepad, and Mouse & Keyboard support.
 - Package signed **Windows x86_64 `.exe`** and **Android `.apk`** (with Leanback Android TV manifest & banner) via GitHub Actions.

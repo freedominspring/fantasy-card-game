@@ -13,7 +13,7 @@ rustup component add rustfmt clippy
 # Install Git LFS (Debian/Ubuntu)
 sudo apt-get update && sudo apt-get install -y git-lfs
 
-# Clone the private repository and enable LFS hooks
+# Clone the repository and enable LFS hooks
 git clone https://github.com/freedominspring/fantasy-card-game.git
 cd fantasy-card-game
 git lfs install --local
@@ -118,4 +118,3 @@ cargo run --release -p fcg-cli -- starter-balance 10
 - [ ] No derived build artifacts (`target/`, `*.apk`, `*.exe`, `*.db`), secrets, or draft art committed.
 - [ ] Any new rules/mechanics include negative rules-enforcement tests proving illegal actions are rejected.
 - [ ] Any new UI action is mapped across Touch, Xbox/Android Gamepad, and Mouse & Keyboard.
-- [ ] Docs (`CHANGELOG.md`, `docs/`) updated if behavior or architecture changed.

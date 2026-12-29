@@ -1,8 +1,9 @@
-//! Fantasy Card Game CLI — seeded duels, faction balance reports, MCTS benchmarks, and 10-year supply sims.
+//! Fantasy Card Game CLI — seeded duels, faction & pair balance reports, MCTS benchmarks, and 10-year supply sims.
 
 use fcg_ai::{
-    choose_action, run_faction_balance_report, run_mcts_vs_heuristic_benchmark, Difficulty,
-    MctsConfig,
+    choose_action, run_constructed_faction_balance, run_faction_balance_report,
+    run_mcts_vs_heuristic_benchmark, run_pair_balance_report, run_parallel_round_robin,
+    summarize_deck_cards, Difficulty, MctsConfig,
 };
 use fcg_core::card::{CardDatabase, Faction};
 use fcg_core::deck::build_starter_deck;
@@ -22,13 +23,19 @@ fn main() {
     match cmd {
         "balance" => {
             let games_per_pair: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
+            let iters: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let cfg = if iters == 0 {
+                MctsConfig::for_difficulty(Difficulty::Easy)
+            } else {
+                MctsConfig::deterministic(Difficulty::Hard, iters, 8)
+            };
             println!(
-                "Running 5-faction round-robin balance report ({} games/pair = {} total matches)...",
+                "Running 5-faction AI-constructed round-robin ({} games/pair = {} matches, mcts_iters={})...",
                 games_per_pair,
-                games_per_pair * 10
+                games_per_pair * 10,
+                iters
             );
-            let cfg = MctsConfig::for_difficulty(Difficulty::Easy);
-            let rows = run_faction_balance_report(&db, games_per_pair, cfg, 4242);
+            let (rows, decks) = run_constructed_faction_balance(&db, games_per_pair, cfg, 4242);
             for r in &rows {
                 let flag = if r.flagged_outside_45_55 {
                     " [FLAG: outside 45-55%]"
@@ -36,13 +43,65 @@ fn main() {
                     " [OK]"
                 };
                 println!(
-                    "  {:<8} | W:{:3} L:{:3} D:{:2} | Win rate: {:5.1}%{}",
+                    "  {:<8} | W:{:3} L:{:3} D:{:2} | Win rate: {:5.1}% (±{:4.1}%){}",
                     format!("{:?}", r.faction),
                     r.wins,
                     r.losses,
                     r.draws,
                     r.win_rate * 100.0,
+                    r.ci95_half_width * 100.0,
                     flag
+                );
+            }
+            if args.iter().any(|a| a == "--decks") {
+                println!("\nConstructed decks:");
+                for (f, d) in &decks {
+                    let list: Vec<String> = summarize_deck_cards(&db, d)
+                        .into_iter()
+                        .map(|(id, name, cnt)| format!("{}x #{} {}", cnt, id, name))
+                        .collect();
+                    println!("  {:?}: {}", f, list.join(", "));
+                }
+            }
+        }
+        "balance-naive" => {
+            let games_per_pair: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
+            let cfg = MctsConfig::for_difficulty(Difficulty::Easy);
+            let rows = run_faction_balance_report(&db, games_per_pair, cfg, 4242);
+            for r in &rows {
+                println!(
+                    "  {:<8} | W:{:3} L:{:3} D:{:2} | Win rate: {:5.1}%",
+                    format!("{:?}", r.faction),
+                    r.wins,
+                    r.losses,
+                    r.draws,
+                    r.win_rate * 100.0
+                );
+            }
+        }
+        "pair-balance" => {
+            let games_per_pair: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let iters: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let cfg = if iters == 0 {
+                MctsConfig::for_difficulty(Difficulty::Easy)
+            } else {
+                MctsConfig::deterministic(Difficulty::Hard, iters, 8)
+            };
+            println!(
+                "Running 10 dual-faction pair round-robin ({} games/pair = {} matches, mcts_iters={})...",
+                games_per_pair,
+                games_per_pair * 45,
+                iters
+            );
+            let rows = run_pair_balance_report(&db, games_per_pair, cfg, 6161);
+            for r in &rows {
+                println!(
+                    "  {:<18} | W:{:3} L:{:3} D:{:2} | Win rate: {:5.1}%",
+                    format!("{:?}/{:?}", r.factions.0, r.factions.1),
+                    r.wins,
+                    r.losses,
+                    r.draws,
+                    r.win_rate * 100.0
                 );
             }
         }
@@ -66,9 +125,16 @@ fn main() {
         }
         "starter-balance" => {
             let num_decks: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let games_per_pair: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let iters: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let cfg = if iters == 0 {
+                MctsConfig::for_difficulty(Difficulty::Easy)
+            } else {
+                MctsConfig::deterministic(Difficulty::Hard, iters, 8)
+            };
             println!(
-                "Generating {} randomized starter decks and running round-robin AI self-play...",
-                num_decks
+                "Generating {} randomized starter decks and running parallel round-robin ({} games/pair, mcts_iters={})...",
+                num_decks, games_per_pair, iters
             );
             let mut decks = Vec::with_capacity(num_decks);
             for i in 0..num_decks {
@@ -77,52 +143,36 @@ fn main() {
                     .expect("Valid starter deck");
                 decks.push(g);
             }
-            let cfg = MctsConfig::for_difficulty(Difficulty::Easy);
-            let mut wins = vec![0u32; num_decks];
-            let mut games = vec![0u32; num_decks];
-            let mut seed = 9000u64;
-            for i in 0..num_decks {
-                for j in (i + 1)..num_decks {
-                    for swap in [false, true] {
-                        seed += 1;
-                        let (a, b) = if swap { (j, i) } else { (i, j) };
-                        let (res, _) = fcg_ai::play_match(
-                            &db,
-                            decks[a].card_ids.clone(),
-                            decks[b].card_ids.clone(),
-                            cfg,
-                            cfg,
-                            seed,
-                        );
-                        games[a] += 1;
-                        games[b] += 1;
-                        if let Some(fcg_core::state::GameResult::Winner(w)) = res {
-                            if w == fcg_core::state::PlayerId::P0 {
-                                wins[a] += 1;
-                            } else {
-                                wins[b] += 1;
-                            }
-                        }
-                    }
-                }
-            }
+            let card_lists: Vec<Vec<String>> = decks.iter().map(|d| d.card_ids.clone()).collect();
+            let (wins, losses, draws) =
+                run_parallel_round_robin(&db, &card_lists, games_per_pair, cfg, 9000);
             let mut rates: Vec<f64> = (0..num_decks)
-                .map(|i| wins[i] as f64 / games[i].max(1) as f64)
+                .map(|i| {
+                    let tot = (wins[i] + losses[i] + draws[i]).max(1) as f64;
+                    (wins[i] as f64 + 0.5 * draws[i] as f64) / tot
+                })
                 .collect();
-            rates.sort_by(|a, b| a.partial_cmp(b).unwrap());
             for (i, d) in decks.iter().enumerate() {
+                let tot = wins[i] + losses[i] + draws[i];
+                let flag = if !(0.40..=0.60).contains(&rates[i]) {
+                    " [OUTSIDE 40-60%]"
+                } else {
+                    " [OK]"
+                };
                 println!(
-                    "  Starter #{:02} ({:?}, power={:.1}): {}/{} ({:.1}%)",
+                    "  Starter #{:02} ({:<18}, power={:4.1}): {:2}/{:2} ({:5.1}%){}",
                     i,
-                    d.factions,
+                    format!("{:?}", d.factions),
                     d.power_score,
                     wins[i],
-                    games[i],
-                    100.0 * wins[i] as f64 / games[i].max(1) as f64
+                    tot,
+                    rates[i] * 100.0,
+                    flag
                 );
             }
+            rates.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!(
-                "  Starter deck win-rate spread: min={:.1}%, median={:.1}%, max={:.1}%",
+                "  Spread: min={:.1}%, median={:.1}%, max={:.1}%",
                 rates.first().unwrap_or(&0.0) * 100.0,
                 rates[rates.len() / 2] * 100.0,
                 rates.last().unwrap_or(&0.0) * 100.0
@@ -131,11 +181,7 @@ fn main() {
         "supply-sim" => {
             let rep = simulate_set_exhaustion(&db, 1.0, 2026);
             println!(
-                "10-Year Supply Simulation (1 hr/day, 14-card packs every 30 min):
-  Total non-basic supply: {}
-  Total boosters opened: {}
-  Play boosters needed: {}
-  Years to run dry: {:.2} yrs",
+                "10-Year Supply Simulation (1 hr/day, 14-card packs every 30 min):\n  Total non-basic supply: {}\n  Total boosters opened: {}\n  Play boosters needed: {}\n  Years to run dry: {:.2} yrs",
                 rep.total_non_basic_supply,
                 rep.total_boosters_opened,
                 rep.play_boosters_needed,
