@@ -26,6 +26,7 @@ fcg-progression = { path = "../progression" }
 fcg-net = { path = "../net" }
 serde.workspace = true
 serde_json.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dependencies.bevy]
 version = "0.15"

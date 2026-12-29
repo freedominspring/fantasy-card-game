@@ -35,10 +35,14 @@ use fcg_core::ux::GameEvent;
 use fcg_net::{NetMessage, SessionMode, MATCH_TCP_PORT};
 use fcg_progression::campaign::{xp_for_level, XpActivity, CAMPAIGN_CHAPTERS};
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
 use std::time::Instant;
 
+mod decks;
+mod lan;
 mod navigation;
+mod rewards;
 
 #[cfg(test)]
 mod tests;
@@ -65,11 +69,17 @@ pub fn run_app(form_factor: DeviceFormFactor, win_size: Option<(f32, f32)>) {
         }
     };
 
+    let plugins = DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(window),
+        ..default()
+    });
+    #[cfg(not(target_os = "android"))]
+    let plugins = plugins.set(AssetPlugin {
+        file_path: card_directory().to_string_lossy().into_owned(),
+        ..default()
+    });
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(window),
-            ..default()
-        }))
+        .add_plugins(plugins)
         .insert_resource(ClearColor(Color::srgb(0.08, 0.09, 0.13)))
         .insert_resource(GameAppState::new(form_factor, win_w as u32, win_h as u32))
         .add_systems(Startup, setup_scene)
@@ -77,6 +87,7 @@ pub fn run_app(form_factor: DeviceFormFactor, win_size: Option<(f32, f32)>) {
             Update,
             (
                 handle_window_resize,
+                refresh_loaded_art,
                 handle_keyboard_and_gamepad_input,
                 handle_text_input_for_lan_ip,
                 navigation::pointer_scroll,
@@ -186,11 +197,11 @@ struct GameAppState {
     trade_ui: LanTradeUiState,
     lan: LanRuntime,
     #[cfg(not(target_os = "android"))]
-    art_dir: PathBuf,
-    #[cfg(not(target_os = "android"))]
-    art_known_files: HashSet<String>,
+    art_known_files: HashMap<String, String>,
     art_handles: HashMap<String, Handle<Image>>,
     status_banner: String,
+    save_error: Option<String>,
+    reward_summary: String,
     dirty: bool,
     // v0.7.0 board feel
     picker: Option<TargetPickerState>,
@@ -226,29 +237,15 @@ impl GameAppState {
         let lan = LanRuntime::new(CARDS_JSON, &profile.device_id);
 
         #[cfg(not(target_os = "android"))]
-        let art_dir = std::env::var("FCG_ART_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("assets/cards"));
-
-        #[cfg(not(target_os = "android"))]
-        let mut art_known_files = HashSet::new();
-        #[cfg(not(target_os = "android"))]
-        if let Ok(entries) = std::fs::read_dir(&art_dir) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.ends_with(".webp") || name.ends_with(".png") {
-                    if let Some(id) = name.split(['.', '-']).next() {
-                        art_known_files.insert(id.to_string());
-                    }
-                }
-            }
-        }
+        let art_known_files = index_card_files(&card_directory());
 
         Self {
             db,
             credits,
             sfx_bank,
-            audio_settings: AudioSettings::default(),
+            audio_settings: profile.audio_settings,
+            save_error: profile.save_warning().map(str::to_owned),
+            reward_summary: String::new(),
             profile,
             screen: AppScreen::MainMenu,
             form_factor,
@@ -258,7 +255,12 @@ impl GameAppState {
             match_mode: MatchMode::QuickAi(Difficulty::Normal),
             match_state: None,
             match_started_at: None,
-            ai_rng: GameRng::new(2026),
+            ai_rng: GameRng::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64,
+            ),
             ai_cooldown: 0.0,
             active_play_accum: 0.0,
             active_animations: Vec::new(),
@@ -270,8 +272,6 @@ impl GameAppState {
             lan_ui: LanLobbyUiState::default(),
             trade_ui: LanTradeUiState::default(),
             lan,
-            #[cfg(not(target_os = "android"))]
-            art_dir,
             #[cfg(not(target_os = "android"))]
             art_known_files,
             art_handles: HashMap::new(),
@@ -294,15 +294,13 @@ impl GameAppState {
         }
     }
 
-    fn player_deck_or_fallback(&self) -> Vec<String> {
-        if self.profile.deck_status(&self.db).is_ok() {
-            self.profile.active_deck.clone()
-        } else {
-            build_starter_deck(&self.db, Faction::Verdant)
-        }
-    }
-
     fn start_ai_match(&mut self, mode: MatchMode, opp_faction: Option<Faction>) {
+        if let Err(problem) = self.profile.deck_status(&self.db) {
+            self.collection_ui.status_message = format!("Fix your deck before playing. {problem}");
+            self.screen = AppScreen::CollectionDeckBuilder;
+            self.dirty = true;
+            return;
+        }
         let diff = match mode {
             MatchMode::QuickAi(d) | MatchMode::CampaignBattle { difficulty: d, .. } => d,
             _ => Difficulty::Normal,
@@ -310,7 +308,7 @@ impl GameAppState {
         self.difficulty = diff;
         self.match_mode = mode;
         let seed = self.ai_rng.next_u64();
-        let d0 = self.player_deck_or_fallback();
+        let d0 = self.profile.active_deck.clone();
         let opp_f = opp_faction.unwrap_or(match seed % 5 {
             0 => Faction::Verdant,
             1 => Faction::Frost,
@@ -318,9 +316,18 @@ impl GameAppState {
             3 => Faction::Ember,
             _ => Faction::Dawn,
         });
-        let d1 = build_starter_deck(&self.db, opp_f);
+        let d1 = match mode {
+            MatchMode::CampaignBattle {
+                chapter, is_boss, ..
+            } => fcg_ai::build_campaign_opponent_deck(&self.db, chapter, is_boss),
+            _ => build_starter_deck(&self.db, opp_f),
+        };
         let state = GameState::new(&self.db, d0, d1, seed).expect("valid match state");
         self.match_state = Some(state);
+        self.active_play_accum = 0.;
+        self.profile.play_timer.current_match_secs = 0;
+        self.travels.clear();
+        self.particles.clear();
         self.match_started_at = Some(Instant::now());
         self.picker = None;
         self.profile.play_timer.record_action();
@@ -348,17 +355,23 @@ impl GameAppState {
 
     fn start_lan_host_match(&mut self, guest_deck: Vec<String>) {
         let seed = self.ai_rng.next_u64();
-        let host_deck = self.player_deck_or_fallback();
-        let valid_guest = if fcg_core::deck::validate_deck(&self.db, &guest_deck).is_ok() {
-            guest_deck
-        } else {
-            build_starter_deck(&self.db, Faction::Ember)
-        };
-        let state =
-            GameState::new(&self.db, host_deck, valid_guest, seed).expect("valid LAN state");
+        if let Err(error) = self.profile.deck_status(&self.db) {
+            self.leave_lan(format!("Edit your deck before playing. {error}"));
+            return;
+        }
+        if let Err(error) = fcg_core::deck::validate_deck(&self.db, &guest_deck) {
+            self.leave_lan(format!("Guest deck rejected. {error}"));
+            return;
+        }
+        let state = GameState::new(&self.db, self.profile.active_deck.clone(), guest_deck, seed)
+            .expect("validated decks");
         self.lan.sync_host_state(&self.db, &state);
         self.match_mode = MatchMode::LanHost;
         self.match_state = Some(state);
+        self.active_play_accum = 0.;
+        self.profile.play_timer.current_match_secs = 0;
+        self.travels.clear();
+        self.particles.clear();
         self.match_started_at = Some(Instant::now());
         self.picker = None;
         self.profile.play_timer.record_action();
@@ -374,6 +387,12 @@ impl GameAppState {
     }
 
     fn finish_match(&mut self, conceded_early: bool) {
+        if self.screen != AppScreen::Match
+            || self.match_state.as_ref().is_none_or(|st| !st.is_over())
+        {
+            return;
+        }
+        self.picker = None;
         let local_player = if self.match_mode == MatchMode::LanGuest {
             PlayerId::P1
         } else {
@@ -388,59 +407,21 @@ impl GameAppState {
                 state.result,
                 Some(fcg_core::state::GameResult::Winner(p)) if p == local_player
             );
-            let level_before = self.profile.progress.level;
-            let xp_earned = match self.match_mode {
-                MatchMode::CampaignBattle {
-                    chapter,
-                    battle,
-                    is_boss,
-                    ..
-                } if won => self
-                    .profile
-                    .progress
-                    .record_campaign_win(chapter, battle, is_boss),
-                MatchMode::LanHost | MatchMode::LanGuest if won => {
-                    let xp = XpActivity::LocalMultiplayerWin.xp_amount();
-                    self.profile.progress.add_xp(xp);
-                    xp
-                }
-                _ if won => {
-                    let xp = XpActivity::AiPracticeWin.xp_amount();
-                    self.profile.progress.add_xp(xp);
-                    xp
-                }
-                _ => {
-                    let xp = XpActivity::CompletedMatchLoss.xp_amount();
-                    self.profile.progress.add_xp(xp);
-                    xp
-                }
-            };
-
-            let packs_earned = self
-                .profile
-                .play_timer
-                .finish_match(state.round, conceded_early);
-            if packs_earned > 0 {
-                self.pending_sfx.push("booster_earned".into());
-            }
-            let _ = self.profile.save_default();
-
-            let prog = ProgressionSnapshot {
-                xp_earned,
-                level_before,
-                level_after: self.profile.progress.level,
-                xp_in_level: self.profile.progress.xp_in_level,
-                xp_for_next_level: xp_for_level(self.profile.progress.level),
-                booster_timer_secs: self.profile.booster_timer_secs(),
-                booster_target_secs: BOOSTER_INTERVAL_SECS,
-            };
-            let stats = MatchStats::compute(&self.db, state, local_player, secs, prog);
+            let prog = self.award_match_rewards(won, state.round, conceded_early);
+            let stats = MatchStats::compute(
+                &self.db,
+                self.match_state.as_ref().unwrap(),
+                local_player,
+                secs,
+                prog,
+            );
+            self.record_quest_progress(&stats, conceded_early);
             let end_sfx = match stats.outcome {
                 MatchOutcome::Victory => "victory_fanfare",
                 MatchOutcome::Defeat => "defeat_sting",
                 MatchOutcome::Draw => "draw_chime",
             };
-            self.pending_sfx.push(end_sfx.into());
+            self.pending_sfx.insert(0, end_sfx.into());
             self.victory_state = Some(VictoryScreenState::new(
                 stats,
                 self.difficulty,
@@ -455,6 +436,9 @@ impl GameAppState {
         if let Some(state) = &mut self.match_state {
             let evs = state.drain_events();
             for ev in evs {
+                if matches!(ev, GameEvent::MatchEnded { .. }) {
+                    continue;
+                }
                 let faction = infer_faction(&self.db, &ev);
                 self.active_animations.push(ActiveAnimation {
                     spec: event_to_animation(&ev),
@@ -484,6 +468,9 @@ impl GameAppState {
         };
         let Some(style) = style else { return };
         let label = match ev {
+            GameEvent::CardDrawn { player, .. } if *player != self.local_actor() => {
+                "Card drawn".into()
+            }
             GameEvent::StackPushed { card_id, .. }
             | GameEvent::StackResolved { card_id, .. }
             | GameEvent::PermanentEnteredPlay { card_id, .. }
@@ -550,6 +537,9 @@ enum UiAction {
     CloseInspect,
     // Main Menu & Navigation
     OpenCampaign,
+    OpenQuests,
+    ReplaceQuest(usize),
+    ClaimQuests,
     StartMatch(Difficulty),
     OpenLanLobby,
     OpenCollection,
@@ -573,6 +563,8 @@ enum UiAction {
     // Collection & Deck Builder
     FilterFaction(Option<Faction>),
     ToggleOwnedOnly,
+    ToggleDeckOnly,
+    Deck(decks::DeckAction),
     CollectionPage(isize),
     SelectCard(String),
     AddCardToDeck(String),
@@ -627,6 +619,12 @@ fn handle_text_input_for_lan_ip(
     mut key_evr: EventReader<KeyboardInput>,
     mut app: ResMut<GameAppState>,
 ) {
+    if decks::editing_name(&app) {
+        for event in key_evr.read() {
+            decks::type_name(&mut app, event);
+        }
+        return;
+    }
     if app.screen != AppScreen::LanLobby || app.tutorial_open {
         key_evr.clear();
         return;
@@ -696,6 +694,29 @@ fn handle_keyboard_and_gamepad_input(
     tree: navigation::UiTree,
 ) {
     let mut actions: Vec<SemanticUiAction> = Vec::new();
+
+    // Letters, spaces and backspace belong to the active deck name editor.
+    if decks::editing_name(&app)
+        && keys.get_just_pressed().any(|key| {
+            matches!(
+                key,
+                KeyCode::KeyW
+                    | KeyCode::KeyA
+                    | KeyCode::KeyS
+                    | KeyCode::KeyD
+                    | KeyCode::KeyI
+                    | KeyCode::KeyN
+                    | KeyCode::KeyT
+                    | KeyCode::KeyF
+                    | KeyCode::KeyL
+                    | KeyCode::KeyM
+                    | KeyCode::Space
+                    | KeyCode::Backspace
+            )
+        })
+    {
+        return;
+    }
 
     // Keyboard parity
     if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) {
@@ -787,6 +808,7 @@ fn handle_keyboard_and_gamepad_input(
     }
     if keys.just_pressed(KeyCode::KeyM) {
         app.audio_settings.muted = !app.audio_settings.muted;
+        app.save_audio();
         app.dirty = true;
     }
 
@@ -834,7 +856,9 @@ fn handle_keyboard_and_gamepad_input(
 }
 
 fn apply_local_player_action(app: &mut GameAppState, desired: Action) {
-    app.profile.play_timer.record_action();
+    if app.screen != AppScreen::Match {
+        return;
+    }
     if app.match_mode == MatchMode::LanGuest {
         let seq = app.lan.guest_view.as_ref().map(|v| v.last_seq).unwrap_or(0);
         if let Err(e) = app.lan.send(&NetMessage::SubmitAction {
@@ -842,6 +866,12 @@ fn apply_local_player_action(app: &mut GameAppState, desired: Action) {
             action: desired,
         }) {
             app.status_banner = e;
+        } else {
+            app.profile.play_timer.record_action();
+            // Wait for the host's next view before choosing another move.
+            if let Some(view) = &mut app.lan.guest_view {
+                view.legal_actions.clear();
+            }
         }
         app.dirty = true;
         return;
@@ -849,11 +879,17 @@ fn apply_local_player_action(app: &mut GameAppState, desired: Action) {
 
     let app_ref = &mut *app;
     if let Some(st) = &mut app_ref.match_state {
+        let conceding = desired == Action::Concede;
+        if conceding && !st.is_over() {
+            st.priority_player = PlayerId::P0;
+        }
+        let early = conceding && st.round < 3;
         if st.priority_player != PlayerId::P0 || st.is_over() {
             return;
         }
         match st.apply_action(&app_ref.db, desired) {
             Ok(()) => {
+                app.profile.play_timer.record_action();
                 app.drain_engine_events();
                 if app.match_mode == MatchMode::LanHost {
                     let app_ref = &mut *app;
@@ -862,7 +898,7 @@ fn apply_local_player_action(app: &mut GameAppState, desired: Action) {
                     }
                 }
                 if app.match_state.as_ref().is_some_and(|s| s.is_over()) {
-                    app.finish_match(false);
+                    app.finish_match(early);
                 }
             }
             Err(e) => {
@@ -1087,7 +1123,8 @@ fn tutorial_close(app: &mut GameAppState) {
     app.tutorial_open = false;
     if !app.profile.tutorial_seen {
         app.profile.tutorial_seen = true;
-        let _ = app.profile.save_default();
+        app.profile.quests.refresh();
+        app.persist();
     }
     app.dirty = true;
 }
@@ -1200,14 +1237,24 @@ fn step_fx_and_auto_pass(time: Res<Time>, mut app: ResMut<GameAppState>) {
     if app.screen == AppScreen::Match && app.auto_pass && app.picker.is_none() && !app.tutorial_open
     {
         app.auto_pass_cooldown -= dt;
-        if app.auto_pass_cooldown <= 0.0 && app.match_mode != MatchMode::LanGuest {
+        if app.auto_pass_cooldown <= 0.0 {
             let actor = app.local_actor();
-            let pass = app
-                .match_state
-                .as_ref()
-                .is_some_and(|st| should_auto_pass(&app.db, st, actor, true));
+            let pass = if app.match_mode == MatchMode::LanGuest {
+                app.lan
+                    .guest_view
+                    .as_ref()
+                    .is_some_and(fcg_net::PlayerView::can_auto_pass)
+            } else {
+                app.match_state
+                    .as_ref()
+                    .is_some_and(|st| should_auto_pass(&app.db, st, actor, true))
+            };
             if pass {
+                let idle = app.profile.play_timer.idle_secs;
                 apply_local_player_action(&mut app, Action::PassPriority);
+                if app.screen == AppScreen::Match {
+                    app.profile.play_timer.idle_secs = idle;
+                }
                 app.auto_pass_cooldown = 0.35;
             }
         }
@@ -1333,6 +1380,9 @@ fn handle_ui_button_clicks(
                 continue;
             }
         }
+        if !matches!(action, UiAction::Deck(_)) {
+            app.collection_ui.confirmation = None;
+        }
         let action = &action;
         match action.clone() {
             UiAction::AllLegalMoves => open_all_legal_moves(&mut app),
@@ -1356,6 +1406,20 @@ fn handle_ui_button_clicks(
                 app.nav.inspecting = false;
                 app.dirty = true;
             }
+            UiAction::OpenQuests => {
+                app.screen = AppScreen::Quests;
+                if app.profile.quests.refresh() {
+                    app.persist();
+                }
+                app.dirty = true;
+            }
+            UiAction::ReplaceQuest(i) => {
+                if app.profile.quests.replace(i) {
+                    app.persist();
+                    app.dirty = true;
+                }
+            }
+            UiAction::ClaimQuests => app.claim_quests(),
             UiAction::OpenCampaign => {
                 app.screen = AppScreen::Campaign;
                 app.dirty = true;
@@ -1363,11 +1427,17 @@ fn handle_ui_button_clicks(
             UiAction::StartMatch(diff) => {
                 app.start_ai_match(MatchMode::QuickAi(diff), None);
             }
+            UiAction::OpenLanLobby if app.screen == AppScreen::LanTrade => {
+                if !app.trade_ui.my_confirmed {
+                    app.abort_trade("Trade cancelled by player.".into());
+                }
+            }
             UiAction::OpenLanLobby => {
                 app.screen = AppScreen::LanLobby;
                 app.dirty = true;
             }
             UiAction::OpenCollection => {
+                app.collection_ui.panel = crate::screens::DeckPanel::Collection;
                 app.screen = AppScreen::CollectionDeckBuilder;
                 app.dirty = true;
             }
@@ -1388,27 +1458,35 @@ fn handle_ui_button_clicks(
                 };
                 app.dirty = true;
             }
+            UiAction::BackToMenu if decks::back(&mut app) => {}
             UiAction::BackToMenu => {
+                if app.lan.connection.is_some() || app.lan.is_host {
+                    app.leave_lan("Disconnected from LAN session.".into());
+                }
                 app.screen = AppScreen::MainMenu;
                 app.picker = None;
                 app.dirty = true;
             }
             UiAction::ToggleMute => {
                 app.audio_settings.muted = !app.audio_settings.muted;
+                app.save_audio();
                 app.dirty = true;
             }
             UiAction::AdjustMaster(d) => {
                 app.audio_settings.master_volume =
                     (app.audio_settings.master_volume + d).clamp(0.0, 1.0);
+                app.save_audio();
                 app.dirty = true;
             }
             UiAction::AdjustSfx(d) => {
                 app.audio_settings.sfx_volume = (app.audio_settings.sfx_volume + d).clamp(0.0, 1.0);
+                app.save_audio();
                 app.dirty = true;
             }
             UiAction::AdjustMusic(d) => {
                 app.audio_settings.music_volume =
                     (app.audio_settings.music_volume + d).clamp(0.0, 1.0);
+                app.save_audio();
                 app.dirty = true;
             }
             UiAction::CycleLayoutPreview => {
@@ -1460,6 +1538,12 @@ fn handle_ui_button_clicks(
                 app.collection_ui.page = 0;
                 app.dirty = true;
             }
+            UiAction::ToggleDeckOnly => {
+                app.collection_ui.deck_only = !app.collection_ui.deck_only;
+                app.collection_ui.page = 0;
+                app.dirty = true;
+            }
+            UiAction::Deck(action) => decks::handle(&mut app, action),
             UiAction::ToggleOwnedOnly => {
                 app.collection_ui.owned_only = !app.collection_ui.owned_only;
                 app.collection_ui.page = 0;
@@ -1486,7 +1570,12 @@ fn handle_ui_button_clicks(
             }
             UiAction::RemoveCardFromDeck(id) => {
                 if app.profile.remove_card_from_deck(&id) {
+                    if app.profile.deck_count(&id) == 0 {
+                        app.collection_ui.locked_ids.remove(&id);
+                    }
                     app.collection_ui.status_message = format!("Removed #{} from active deck.", id);
+                } else if app.profile.deck_count(&id) > 0 {
+                    app.collection_ui.status_message = "Could not save deck. Card kept.".into();
                 } else {
                     app.collection_ui.status_message =
                         format!("#{} is not in your active deck.", id);
@@ -1499,9 +1588,15 @@ fn handle_ui_button_clicks(
                 let app_ref = &mut *app;
                 match app_ref.profile.open_next_booster(&app_ref.db, seed) {
                     Ok(cards) => {
+                        app.booster_ui.status_message = if cards.is_empty() {
+                            "Set complete. Earned 250 XP and 50 cosmetic shards.".into()
+                        } else {
+                            format!(
+                                "Opened {} cards. Collection and supply updated.",
+                                cards.len()
+                            )
+                        };
                         app.booster_ui.last_opened_cards = cards;
-                        app.booster_ui.status_message =
-                            "Opened 14-card booster pack! Collection & supply caps updated.".into();
                         app.pending_sfx.push("victory_fanfare".into());
                     }
                     Err(e) => app.booster_ui.status_message = e,
@@ -1554,132 +1649,16 @@ fn handle_ui_button_clicks(
                 }
                 app.dirty = true;
             }
-            UiAction::LanDisconnect => {
-                app.lan.disconnect();
-                app.lan_ui.is_hosting = false;
-                app.lan_ui.connected_peer_name = None;
-                app.lan_ui.status_banner = "Disconnected from LAN session.".into();
-                app.dirty = true;
-            }
-            UiAction::LanStartDuel => {
-                if app.lan.is_host && app.lan.handshake_ok {
-                    let guest_deck = build_starter_deck(&app.db, Faction::Ember);
-                    app.start_lan_host_match(guest_deck);
-                } else if !app.lan.is_host && app.lan.handshake_ok {
-                    app.match_mode = MatchMode::LanGuest;
-                    app.screen = AppScreen::Match;
-                    app.status_banner = "Waiting for LAN Host to deal opening hands...".into();
-                    app.dirty = true;
-                }
-            }
-            UiAction::LanOpenTrade => {
-                if app.lan.handshake_ok {
-                    app.trade_page = 0;
-                    let tid = format!("trade-{}", app.ai_rng.next_u64() % 1_000_000);
-                    app.trade_ui = LanTradeUiState {
-                        trade_id: tid,
-                        status_message:
-                            "Select owned cards to offer, then Lock and Confirm for atomic swap."
-                                .into(),
-                        ..default()
-                    };
-                    app.screen = AppScreen::LanTrade;
-                    app.dirty = true;
-                }
-            }
-            UiAction::TradeToggleOffer(serial) => {
-                if let Some(pos) = app
-                    .trade_ui
-                    .my_offer_serials
-                    .iter()
-                    .position(|s| s == &serial)
-                {
-                    app.trade_ui.my_offer_serials.remove(pos);
-                } else if app.trade_ui.my_offer_serials.len() < 10 {
-                    app.trade_ui.my_offer_serials.push(serial);
-                }
-                // Editing resets locks & confirmations on both sides
-                app.trade_ui.my_locked = false;
-                app.trade_ui.peer_locked = false;
-                app.trade_ui.my_confirmed = false;
-                app.trade_ui.peer_confirmed = false;
-                let offered_cards = app
-                    .profile
-                    .collection
-                    .owned
-                    .iter()
-                    .filter(|c| app.trade_ui.my_offer_serials.contains(&c.serial))
-                    .cloned()
-                    .collect();
-                let tid = app.trade_ui.trade_id.clone();
-                let _ = app.lan.send(&NetMessage::TradeOfferUpdate {
-                    trade_id: tid,
-                    offered_cards,
-                });
-                app.dirty = true;
-            }
-            UiAction::TradeLockOffer => {
-                app.trade_ui.my_locked = true;
-                let tid = app.trade_ui.trade_id.clone();
-                let _ = app.lan.send(&NetMessage::TradeLock { trade_id: tid });
-                app.trade_ui.status_message = "Your offer is locked. Waiting for peer lock.".into();
-                app.dirty = true;
-            }
-            UiAction::TradeConfirmCommit => {
-                if app.trade_ui.my_locked && app.trade_ui.peer_locked {
-                    app.trade_ui.my_confirmed = true;
-                    let tid = app.trade_ui.trade_id.clone();
-                    let _ = app.lan.send(&NetMessage::TradeConfirm { trade_id: tid });
-                    if app.trade_ui.peer_confirmed {
-                        let tid = app.trade_ui.trade_id.clone();
-                        let _ = app.lan.send(&NetMessage::TradeCommit { trade_id: tid });
-                        let peer_id = app
-                            .lan
-                            .peer_device_id
-                            .clone()
-                            .unwrap_or_else(|| "lan-peer".into());
-                        let app_ref = &mut *app;
-                        match apply_local_trade_commit(
-                            &app_ref.db,
-                            &mut app_ref.profile,
-                            &app_ref.trade_ui.trade_id,
-                            &app_ref.trade_ui.my_offer_serials,
-                            &app_ref.trade_ui.peer_offer_cards,
-                            &peer_id,
-                        ) {
-                            Ok((r, s)) => {
-                                app.trade_ui.status_message = format!(
-                                    "Atomic trade committed! Sent {}, received {}. Supply caps preserved.",
-                                    s, r
-                                );
-                                app.trade_ui.my_offer_serials.clear();
-                                app.trade_ui.peer_offer_cards.clear();
-                                app.trade_ui.my_locked = false;
-                                app.trade_ui.peer_locked = false;
-                                app.trade_ui.my_confirmed = false;
-                                app.trade_ui.peer_confirmed = false;
-                                app.pending_sfx.push("victory_fanfare".into());
-                            }
-                            Err(e) => app.trade_ui.status_message = e,
-                        }
-                    } else {
-                        app.trade_ui.status_message =
-                            "Confirmed! Waiting for peer to confirm...".into();
-                    }
-                } else {
-                    app.trade_ui.status_message =
-                        "Both players must Lock their offers before Confirming.".into();
-                }
-                app.dirty = true;
-            }
+            UiAction::LanDisconnect => app.leave_lan("Disconnected from LAN session.".into()),
+            UiAction::LanStartDuel => app.invite_or_join_duel(),
+            UiAction::LanOpenTrade => app.open_trade(),
+            UiAction::TradeToggleOffer(serial) => app.toggle_trade_offer(serial),
+            UiAction::TradeLockOffer => app.lock_offer(),
+            UiAction::TradeConfirmCommit => app.confirm_trade(),
             UiAction::TradeAbort => {
-                let tid = app.trade_ui.trade_id.clone();
-                let _ = app.lan.send(&NetMessage::TradeAbort {
-                    trade_id: tid,
-                    reason: "Cancelled by player".into(),
-                });
-                app.screen = AppScreen::LanLobby;
-                app.dirty = true;
+                if !app.trade_ui.my_confirmed {
+                    app.abort_trade("Trade cancelled by player.".into());
+                }
             }
             // In-Match
             UiAction::PlayHandCard(idx) => play_hand_card_at(&mut app, idx),
@@ -1758,14 +1737,17 @@ fn handle_ui_button_clicks(
             UiAction::PassPriority => {
                 apply_local_player_action(&mut app, Action::PassPriority);
             }
-            UiAction::Concede => {
-                let early = app.match_state.as_ref().is_some_and(|s| s.round < 3);
-                apply_local_player_action(&mut app, Action::Concede);
-                if app.screen == AppScreen::Match {
-                    app.finish_match(early);
-                }
-            }
+            UiAction::Concede => apply_local_player_action(&mut app, Action::Concede),
             UiAction::VictoryButton(btn) => match btn {
+                VictoryButton::Rematch
+                    if matches!(app.match_mode, MatchMode::LanHost | MatchMode::LanGuest) =>
+                {
+                    app.screen = AppScreen::LanLobby;
+                    app.lan_ui.status_banner =
+                        "Back in the lobby. The host can invite another duel or open a trade."
+                            .into();
+                    app.dirty = true;
+                }
                 VictoryButton::Rematch => {
                     let mode = app
                         .victory_state
@@ -1775,10 +1757,12 @@ fn handle_ui_button_clicks(
                     app.start_ai_match(mode, None);
                 }
                 VictoryButton::ContinueCampaign => {
+                    app.lan.disconnect();
                     app.screen = AppScreen::Campaign;
                     app.dirty = true;
                 }
                 VictoryButton::BackToMenu => {
+                    app.lan.disconnect();
                     app.screen = AppScreen::MainMenu;
                     app.dirty = true;
                 }
@@ -1791,6 +1775,7 @@ fn step_ai_lan_and_events(
     time: Res<Time>,
     mut commands: Commands,
     mut audio_assets: ResMut<Assets<AudioSource>>,
+    windows: Query<&Window>,
     mut app: ResMut<GameAppState>,
 ) {
     let dt = time.delta_secs();
@@ -1809,144 +1794,29 @@ fn step_ai_lan_and_events(
         vs.celebration_elapsed_secs += dt;
     }
 
-    // Tick 30-minute active-play booster timer during matches
-    if app.screen == AppScreen::Match {
+    // A backgrounded window or a waiting LAN guest must not accrue play time.
+    if app.screen == AppScreen::Match
+        && windows.iter().any(|w| w.focused)
+        && (app.match_mode != MatchMode::LanGuest || app.lan.guest_view.is_some())
+    {
         app.active_play_accum += dt;
         if app.active_play_accum >= 1.0 {
             let whole = app.active_play_accum as u64;
             app.active_play_accum -= whole as f32;
+            let old = app.profile.play_timer.idle_secs;
             app.profile.play_timer.tick_active(whole);
+            let new = app.profile.play_timer.idle_secs;
+            if [90, 120].iter().any(|&t| old < t && new >= t) {
+                app.dirty = true;
+            }
         }
     }
 
-    // Poll LAN discovery & TCP messages when in LAN screens or LAN match
-    if matches!(
-        app.screen,
-        AppScreen::LanLobby | AppScreen::LanTrade | AppScreen::Match
-    ) {
-        let mode = if app.screen == AppScreen::LanTrade {
-            SessionMode::Trade
-        } else {
-            SessionMode::Duel
-        };
-        let profile_clone = app.profile.clone();
-        let lan_events = app.lan.poll(&profile_clone, mode);
-        for ev in lan_events {
-            match ev {
-                LanEvent::Connected { peer_name, is_host } => {
-                    app.lan_ui.connected_peer_name = Some(peer_name.clone());
-                    app.lan_ui.status_banner = format!(
-                        "Connected to {} ({}) — Version handshake PASSED!",
-                        peer_name,
-                        if is_host { "Host" } else { "Guest" }
-                    );
-                    app.dirty = true;
-                }
-                LanEvent::VersionRejected { reason } => {
-                    app.lan_ui.connected_peer_name = None;
-                    app.lan_ui.status_banner = format!("Version Mismatch Refused: {}", reason);
-                    app.dirty = true;
-                }
-                LanEvent::MatchStartedHost { guest_deck } => {
-                    app.start_lan_host_match(guest_deck);
-                }
-                LanEvent::GuestViewUpdated(_) => {
-                    if app.match_mode == MatchMode::LanGuest {
-                        app.screen = AppScreen::Match;
-                        let state: &mut GameAppState = &mut app;
-                        if let (Some(picker), Some(view)) =
-                            (state.picker.as_mut(), state.lan.guest_view.as_ref())
-                        {
-                            let before = picker.options.len();
-                            picker
-                                .options
-                                .retain(|o| crate::polish::guest_action_is_legal(view, &o.action));
-                            if picker.options.is_empty() {
-                                app.picker = None;
-                            } else if before != picker.options.len() {
-                                app.picker_focus = 0;
-                                app.nav.key = None;
-                            }
-                        }
-                        app.dirty = true;
-                    }
-                }
-                LanEvent::GuestActionReceived(act) => {
-                    if app.match_mode == MatchMode::LanHost {
-                        let app_ref = &mut *app;
-                        if let Some(st) = &mut app_ref.match_state {
-                            if st.priority_player == PlayerId::P1 {
-                                let _ = st.apply_action(&app_ref.db, act);
-                            }
-                        }
-                        app.drain_engine_events();
-                        let app_ref = &mut *app;
-                        if let Some(st) = &app_ref.match_state {
-                            app_ref.lan.sync_host_state(&app_ref.db, st);
-                        }
-                        if app.match_state.as_ref().is_some_and(|s| s.is_over()) {
-                            app.finish_match(false);
-                        }
-                        app.dirty = true;
-                    }
-                }
-                LanEvent::TradeOfferReceived(cards) => {
-                    app.trade_ui.peer_offer_cards = cards;
-                    app.trade_ui.my_locked = false;
-                    app.trade_ui.peer_locked = false;
-                    app.trade_ui.my_confirmed = false;
-                    app.trade_ui.peer_confirmed = false;
-                    app.dirty = true;
-                }
-                LanEvent::TradePeerLocked => {
-                    app.trade_ui.peer_locked = true;
-                    app.dirty = true;
-                }
-                LanEvent::TradePeerConfirmed => {
-                    app.trade_ui.peer_confirmed = true;
-                    app.dirty = true;
-                }
-                LanEvent::TradeCommitted { .. } => {
-                    let peer_id = app
-                        .lan
-                        .peer_device_id
-                        .clone()
-                        .unwrap_or_else(|| "lan-peer".into());
-                    let app_ref = &mut *app;
-                    if let Ok((r, s)) = apply_local_trade_commit(
-                        &app_ref.db,
-                        &mut app_ref.profile,
-                        &app_ref.trade_ui.trade_id,
-                        &app_ref.trade_ui.my_offer_serials,
-                        &app_ref.trade_ui.peer_offer_cards,
-                        &peer_id,
-                    ) {
-                        app.trade_ui.status_message = format!(
-                            "Atomic trade committed! Sent {}, received {}. Supply caps preserved.",
-                            s, r
-                        );
-                        app.trade_ui.my_offer_serials.clear();
-                        app.trade_ui.peer_offer_cards.clear();
-                        app.trade_ui.my_locked = false;
-                        app.trade_ui.peer_locked = false;
-                        app.trade_ui.my_confirmed = false;
-                        app.trade_ui.peer_confirmed = false;
-                        app.pending_sfx.push("victory_fanfare".into());
-                    }
-                    app.dirty = true;
-                }
-                LanEvent::TradeAborted { reason } => {
-                    app.trade_ui.status_message = format!("Trade aborted: {}", reason);
-                    app.screen = AppScreen::LanLobby;
-                    app.dirty = true;
-                }
-                LanEvent::Disconnected { reason } => {
-                    app.lan_ui.connected_peer_name = None;
-                    app.lan_ui.status_banner = format!("LAN disconnected: {}", reason);
-                    app.dirty = true;
-                }
-            }
-        }
+    if matches!(app.screen, AppScreen::LanLobby | AppScreen::LanTrade)
+        || (app.screen == AppScreen::Match
+            && matches!(app.match_mode, MatchMode::LanHost | MatchMode::LanGuest))
+    {
+        app.poll_lan();
     }
 
     // Play pending procedural SFX through Bevy Audio
@@ -2010,58 +1880,77 @@ fn faction_color(f: Option<Faction>) -> Color {
     }
 }
 
-/// Load bundled card face WebP/PNG if present (desktop assets/cards/<id>.webp or Android APK assets/cards/<id>.webp).
+/// Resolve one directory for both discovery and the Bevy filesystem reader.
+/// A portable build must also work when launched outside its install folder.
+#[cfg(not(target_os = "android"))]
+fn card_directory() -> PathBuf {
+    let local = std::env::current_dir().unwrap_or_default();
+    if let Some(path) = std::env::var_os("FCG_ART_DIR") {
+        return local.join(path);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let bundled = exe.with_file_name("assets").join("cards");
+        if bundled.is_dir() {
+            return bundled;
+        }
+    }
+    local.join("assets/cards")
+}
+
+#[cfg(not(target_os = "android"))]
+fn index_card_files(dir: &std::path::Path) -> HashMap<String, String> {
+    let mut files = HashMap::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for file in entries.flatten() {
+            let name = file.file_name().to_string_lossy().into_owned();
+            let id = name.split(['.', '-']).next().unwrap_or_default();
+            if id.len() == 4
+                && id.bytes().all(|b| b.is_ascii_digit())
+                && (name.ends_with(".webp") || name.ends_with(".png"))
+            {
+                if name == format!("{id}.webp") {
+                    files.insert(id.to_owned(), name);
+                } else {
+                    files.entry(id.to_owned()).or_insert(name);
+                }
+            }
+        }
+    }
+    files
+}
+
+fn refresh_loaded_art(mut events: EventReader<AssetEvent<Image>>, mut app: ResMut<GameAppState>) {
+    for event in events.read() {
+        if let AssetEvent::Added { id } = event {
+            if app.art_handles.values().any(|h| h.id() == *id) {
+                app.dirty = true;
+            }
+        }
+    }
+}
+
 fn try_load_card_art(
     app: &mut GameAppState,
-    asset_server: &AssetServer,
+    server: &AssetServer,
     images: &Assets<Image>,
-    card_id: &str,
+    id: &str,
 ) -> Option<Handle<Image>> {
-    if let Some(h) = app.art_handles.get(card_id) {
-        return if images.contains(h) {
-            Some(h.clone())
-        } else {
-            None
-        };
-    }
-
-    #[cfg(target_os = "android")]
-    {
-        let rel = format!("cards/{}.webp", card_id);
-        let h: Handle<Image> = asset_server.load(rel);
-        app.art_handles.insert(card_id.to_string(), h.clone());
-        return if images.contains(&h) { Some(h) } else { None };
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
-        if app.art_known_files.contains(card_id) {
-            let webp_path = app.art_dir.join(format!("{}.webp", card_id));
-            let rel = if webp_path.exists() {
-                format!("cards/{}.webp", card_id)
-            } else if let Ok(entries) = std::fs::read_dir(&app.art_dir) {
-                entries
-                    .flatten()
-                    .find_map(|e| {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if name.starts_with(card_id)
-                            && (name.ends_with(".webp") || name.ends_with(".png"))
-                        {
-                            Some(format!("cards/{}", name))
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| format!("cards/{}.webp", card_id))
-            } else {
-                format!("cards/{}.webp", card_id)
-            };
-            let h: Handle<Image> = asset_server.load(rel);
-            app.art_handles.insert(card_id.to_string(), h.clone());
-            return if images.contains(&h) { Some(h) } else { None };
+    if !app.art_handles.contains_key(id) {
+        #[cfg(target_os = "android")]
+        let path = format!("cards/{id}.webp");
+        #[cfg(not(target_os = "android"))]
+        let path = app.art_known_files.get(id)?.clone();
+        // Bound the decoded texture cache on phones when browsing a whole set.
+        if app.art_handles.len() >= 96 {
+            app.art_handles.retain(|_, h| images.get(h).is_none());
+            if app.art_handles.len() >= 96 {
+                app.art_handles.clear();
+            }
         }
-        None
+        app.art_handles.insert(id.to_owned(), server.load(path));
     }
+    let handle = app.art_handles.get(id)?;
+    images.contains(handle).then(|| handle.clone())
 }
 
 fn spawn_btn(parent: &mut ChildBuilder, label: &str, action: UiAction, bg: Color, focused: bool) {
@@ -2138,9 +2027,10 @@ fn rebuild_ui_when_dirty(
         ))
         .with_children(|root| match screen {
             AppScreen::MainMenu => build_main_menu_ui(root, &app),
+            AppScreen::Quests => rewards::build_quests_ui(root, &app),
             AppScreen::Campaign => build_campaign_ui(root, &app),
             AppScreen::CollectionDeckBuilder => {
-                build_collection_ui(root, &mut app, &asset_server, &images)
+                decks::build_collection_ui(root, &mut app, &asset_server, &images)
             }
             AppScreen::BoosterOpening => build_booster_ui(root, &mut app, &asset_server, &images),
             AppScreen::LanLobby => build_lan_lobby_ui(root, &app),
@@ -2254,6 +2144,11 @@ fn build_main_menu_ui(root: &mut ChildBuilder, app: &GameAppState) {
                     Color::srgb(0.56, 0.36, 0.14),
                 ),
                 (
+                    format!("Quests ({} XP ready)",app.profile.quests.pending_xp),
+                    UiAction::OpenQuests,
+                    Color::srgb(0.36,0.30,0.57),
+                ),
+                (
                     "How to Play (Tutorial)".into(),
                     UiAction::OpenTutorial,
                     Color::srgb(0.22, 0.40, 0.46),
@@ -2307,7 +2202,8 @@ fn build_main_menu_ui(root: &mut ChildBuilder, app: &GameAppState) {
     root.spawn((
         Text::new(format!(
             "{}  |  Input: {:?}  |  Touch / Mouse / Keyboard / Xbox Controller supported",
-            app.status_banner, app.input_router.mode
+            app.save_error.as_deref().unwrap_or(&app.status_banner),
+            app.input_router.mode
         )),
         TextFont {
             font_size: 13.0,
@@ -2393,7 +2289,7 @@ fn build_campaign_ui(root: &mut ChildBuilder, app: &GameAppState) {
             })
             .with_children(|row| {
                 for b in 0..def.regular_battles {
-                    let key = format!("c{}-b{}", def.index, b);
+                    let key = format!("ch{}-b{}", def.index, b);
                     let done = app.profile.progress.completed_battles.contains(&key);
                     let label = if done {
                         format!("Battle {} [WON]", b + 1)
@@ -2441,285 +2337,6 @@ fn build_campaign_ui(root: &mut ChildBuilder, app: &GameAppState) {
         Color::srgb(0.28, 0.30, 0.38),
         false,
     );
-}
-
-fn build_collection_ui(
-    root: &mut ChildBuilder,
-    app: &mut GameAppState,
-    asset_server: &AssetServer,
-    images: &Assets<Image>,
-) {
-    let deck_ok = app.profile.deck_status(&app.db);
-    let deck_banner = match &deck_ok {
-        Ok(()) => format!(
-            "Active Deck: {} cards [LEGAL]",
-            app.profile.active_deck.len()
-        ),
-        Err(e) => format!(
-            "Active Deck: {} cards [{}]",
-            app.profile.active_deck.len(),
-            e
-        ),
-    };
-
-    // Filter cards
-    let filter_f = app.collection_ui.filter_faction;
-    let owned_only = app.collection_ui.owned_only;
-    let mut matching_ids: Vec<String> = app
-        .db
-        .all()
-        .iter()
-        .filter(|c| {
-            let f_ok = filter_f.is_none_or(|f| c.factions.contains(&f));
-            let o_ok = !owned_only
-                || c.supply_cap.is_none()
-                || app.profile.collection.owned_count(&c.id) > 0;
-            f_ok && o_ok
-        })
-        .map(|c| c.id.clone())
-        .collect();
-    matching_ids.sort();
-
-    let per_page = 12usize;
-    let max_page = matching_ids.len().saturating_sub(1) / per_page;
-    if app.collection_ui.page > max_page {
-        app.collection_ui.page = max_page;
-    }
-    let start = app.collection_ui.page * per_page;
-    let page_ids: Vec<String> = matching_ids
-        .iter()
-        .skip(start)
-        .take(per_page)
-        .cloned()
-        .collect();
-    let selected_id = app.collection_ui.selected_card_id.clone();
-
-    // Preload card art handles
-    let mut art_map: HashMap<String, Handle<Image>> = HashMap::new();
-    for id in &page_ids {
-        if let Some(h) = try_load_card_art(app, asset_server, images, id) {
-            art_map.insert(id.clone(), h);
-        }
-    }
-    if let Some(h) = try_load_card_art(app, asset_server, images, &selected_id) {
-        art_map.insert(selected_id.clone(), h);
-    }
-
-    root.spawn(Node {
-        flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(6.0),
-        ..default()
-    })
-    .with_children(|col| {
-        col.spawn((
-            Text::new(format!(
-                "COLLECTION & DECK BUILDER  |  {}  |  Page {}/{}",
-                deck_banner,
-                app.collection_ui.page + 1,
-                max_page + 1
-            )),
-            TextFont {
-                font_size: 18.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.96, 0.86, 0.52)),
-        ));
-
-        // Filter bar
-        col.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            ..default()
-        })
-        .with_children(|row| {
-            spawn_btn(
-                row,
-                "All",
-                UiAction::FilterFaction(None),
-                Color::srgb(0.28, 0.30, 0.38),
-                filter_f.is_none(),
-            );
-            for f in [
-                Faction::Verdant,
-                Faction::Frost,
-                Faction::Shadow,
-                Faction::Ember,
-                Faction::Dawn,
-            ] {
-                spawn_btn(
-                    row,
-                    &format!("{:?}", f),
-                    UiAction::FilterFaction(Some(f)),
-                    faction_color(Some(f)),
-                    filter_f == Some(f),
-                );
-            }
-            spawn_btn(
-                row,
-                if owned_only {
-                    "Owned: YES"
-                } else {
-                    "Owned: ALL"
-                },
-                UiAction::ToggleOwnedOnly,
-                Color::srgb(0.32, 0.36, 0.44),
-                owned_only,
-            );
-            spawn_btn(
-                row,
-                "< Prev",
-                UiAction::CollectionPage(-1),
-                Color::srgb(0.24, 0.26, 0.32),
-                false,
-            );
-            spawn_btn(
-                row,
-                "Next >",
-                UiAction::CollectionPage(1),
-                Color::srgb(0.24, 0.26, 0.32),
-                false,
-            );
-        });
-
-        // Card grid (each card shows its Supply Cap!)
-        col.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            ..default()
-        })
-        .with_children(|grid| {
-            for id in &page_ids {
-                if let Some(card) = app.db.get(id) {
-                    let owned = if card.supply_cap.is_none() {
-                        "∞".to_string()
-                    } else {
-                        app.profile.collection.owned_count(id).to_string()
-                    };
-                    let in_deck = app.profile.deck_count(id);
-                    let supply = app.profile.format_supply_badge(card);
-                    let is_sel = *id == selected_id;
-                    let bg = faction_color(card.factions.first().copied());
-
-                    grid.spawn((
-                        Button,
-                        UiAction::SelectCard(id.clone()),
-                        Node {
-                            width: Val::Px(170.0),
-                            padding: UiRect::all(Val::Px(6.0)),
-                            margin: UiRect::all(Val::Px(3.0)),
-                            border: UiRect::all(Val::Px(if is_sel { 3.0 } else { 1.0 })),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(3.0),
-                            ..default()
-                        },
-                        BackgroundColor(bg),
-                        BorderColor(if is_sel {
-                            Color::srgb(1.0, 0.85, 0.35)
-                        } else {
-                            Color::srgb(0.55, 0.58, 0.65)
-                        }),
-                    ))
-                    .with_children(|tile| {
-                        if let Some(h) = art_map.get(id) {
-                            tile.spawn((
-                                ImageNode::new(h.clone()),
-                                Node {
-                                    width: Val::Px(90.0),
-                                    height: Val::Px(126.0),
-                                    ..default()
-                                },
-                            ));
-                        }
-                        tile.spawn((
-                            Text::new(format!("#{} {}", card.id, card.name)),
-                            TextFont {
-                                font_size: 13.0,
-                                ..default()
-                            },
-                            TextColor(Color::WHITE),
-                        ));
-                        tile.spawn((
-                            Text::new(format!("{} | Owned: {} | Deck: {}", supply, owned, in_deck)),
-                            TextFont {
-                                font_size: 11.0,
-                                ..default()
-                            },
-                            TextColor(Color::srgb(0.95, 0.92, 0.72)),
-                        ));
-                    });
-                }
-            }
-        });
-
-        // Selected card inspector + Add/Remove Deck controls
-        if let Some(card) = app.db.get(&selected_id) {
-            let supply = app.profile.format_supply_badge(card);
-            col.spawn(Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(10.0),
-                padding: UiRect::all(Val::Px(8.0)),
-                ..default()
-            })
-            .with_children(|insp| {
-                insp.spawn((
-                    Text::new(format!(
-                        "Selected: #{} {} ({:?}, Cost {}) — {} — {}",
-                        card.id,
-                        card.name,
-                        card.card_type,
-                        card.cost.total(0),
-                        supply,
-                        card.rules_text
-                    )),
-                    TextFont {
-                        font_size: 13.0,
-                        ..default()
-                    },
-                    TextColor(Color::WHITE),
-                ));
-                spawn_btn(
-                    insp,
-                    "+ Add to Deck",
-                    UiAction::AddCardToDeck(selected_id.clone()),
-                    Color::srgb(0.20, 0.48, 0.28),
-                    false,
-                );
-                spawn_btn(
-                    insp,
-                    "- Remove",
-                    UiAction::RemoveCardFromDeck(selected_id.clone()),
-                    Color::srgb(0.50, 0.22, 0.22),
-                    false,
-                );
-            });
-        }
-    });
-
-    root.spawn(Node {
-        flex_direction: FlexDirection::Row,
-        justify_content: JustifyContent::SpaceBetween,
-        align_items: AlignItems::Center,
-        ..default()
-    })
-    .with_children(|bot| {
-        bot.spawn((
-            Text::new(&app.collection_ui.status_message),
-            TextFont {
-                font_size: 13.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.82, 0.88, 0.96)),
-        ));
-        spawn_btn(
-            bot,
-            "Back to Main Menu",
-            UiAction::BackToMenu,
-            Color::srgb(0.28, 0.30, 0.38),
-            false,
-        );
-    });
 }
 
 fn build_booster_ui(
@@ -2861,23 +2478,29 @@ fn build_lan_lobby_ui(root: &mut ChildBuilder, app: &GameAppState) {
             ..default()
         })
         .with_children(|row| {
-            spawn_btn(row, "Host LAN Session", UiAction::LanHostStart, Color::srgb(0.20, 0.46, 0.30), false);
-            spawn_btn(
-                row,
-                &format!("Join Manual IP ({}:{})", app.lan_ui.manual_ip, MATCH_TCP_PORT),
-                UiAction::LanJoinManualIp,
-                Color::srgb(0.24, 0.36, 0.56),
-                false,
-            );
-            if app.lan.handshake_ok {
-                spawn_btn(row, "Start Head-to-Head Match", UiAction::LanStartDuel, Color::srgb(0.56, 0.24, 0.20), true);
-                spawn_btn(row, "Open Atomic LAN Trade", UiAction::LanOpenTrade, Color::srgb(0.54, 0.38, 0.16), false);
+            if !app.lan.handshake_ok {
+                spawn_btn(row, "Host LAN Session", UiAction::LanHostStart, Color::srgb(0.20, 0.46, 0.30), false);
+                spawn_btn(
+                    row,
+                    &format!("Join Manual IP ({}:{})", app.lan_ui.manual_ip, MATCH_TCP_PORT),
+                    UiAction::LanJoinManualIp,
+                    Color::srgb(0.24, 0.36, 0.56),
+                    false,
+                );
+            } else if app.lan.is_host && !app.lan.duel_invited {
+                spawn_btn(row, "Invite to Duel", UiAction::LanStartDuel, Color::srgb(0.56, 0.24, 0.20), true);
+                spawn_btn(row, "Open LAN Trade", UiAction::LanOpenTrade, Color::srgb(0.54, 0.38, 0.16), false);
+            } else if !app.lan.is_host && app.lan.duel_invited {
+                spawn_btn(row, "Accept Duel", UiAction::LanStartDuel, Color::srgb(0.56, 0.24, 0.20), true);
             }
             if app.lan.is_host || app.lan.connection.is_some() {
                 spawn_btn(row, "Disconnect", UiAction::LanDisconnect, Color::srgb(0.38, 0.20, 0.22), false);
             }
         });
 
+        if app.lan.handshake_ok {
+            return;
+        }
         col.spawn((
             Text::new(format!("Host IP: [{}]   (on-screen numpad works with touch, mouse, and controller)", app.lan_ui.manual_ip)),
             TextFont { font_size: 16.0, ..default() },
@@ -2973,8 +2596,7 @@ fn build_lan_trade_ui(root: &mut ChildBuilder, app: &GameAppState) {
     .with_children(|col| {
         col.spawn((
             Text::new(format!(
-                "ATOMIC LAN TRADE ({})  |  Your Offer: {} cards ({})  |  Peer Offer: {} cards ({})",
-                app.trade_ui.trade_id,
+                "LAN TRADE  |  Your Offer: {} cards ({})  |  Peer Offer: {} cards ({})",
                 app.trade_ui.my_offer_serials.len(),
                 if app.trade_ui.my_locked { "LOCKED" } else { "Editing" },
                 app.trade_ui.peer_offer_cards.len(),
@@ -2990,6 +2612,12 @@ fn build_lan_trade_ui(root: &mut ChildBuilder, app: &GameAppState) {
             TextColor(Color::WHITE),
         ));
 
+        app.render_trade_summary(col);
+        if app.trade_ui.my_confirmed {
+            spawn_btn(col, "Disconnect", UiAction::LanDisconnect, Color::srgb(0.50, 0.20, 0.22), false);
+            return;
+        }
+
         col.spawn(Node {
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Wrap,
@@ -2999,7 +2627,7 @@ fn build_lan_trade_ui(root: &mut ChildBuilder, app: &GameAppState) {
             spawn_btn(row, "1. Lock Offer", UiAction::TradeLockOffer, Color::srgb(0.24, 0.38, 0.56), !app.trade_ui.my_locked);
             spawn_btn(
                 row,
-                "2. Confirm Atomic Swap",
+                "2. Confirm Trade",
                 UiAction::TradeConfirmCommit,
                 if app.trade_ui.my_locked && app.trade_ui.peer_locked {
                     Color::srgb(0.20, 0.50, 0.28)
@@ -3052,6 +2680,9 @@ fn build_lan_trade_ui(root: &mut ChildBuilder, app: &GameAppState) {
         });
     });
 
+    if app.trade_ui.my_confirmed {
+        return;
+    }
     let trade_pages = (app.profile.collection.owned.len().saturating_sub(1) / 18) + 1;
     if trade_pages > 1 {
         root.spawn(Node {
@@ -3234,6 +2865,9 @@ fn build_victory_ui(root: &mut ChildBuilder, app: &GameAppState) {
                     s.soldiers_lost, s.soldiers_destroyed, s.crystals_stored, s.crystals_spent
                 ),
                 format!("MVP Card: {}", mvp),
+                app.save_error
+                    .clone()
+                    .unwrap_or_else(|| app.reward_summary.clone()),
                 format!(
                     "XP +{}  |  Level {} -> {} ({}/{} XP)  |  Booster Timer: {:02}:{:02}/30:00",
                     s.xp_earned,
@@ -3263,7 +2897,11 @@ fn build_victory_ui(root: &mut ChildBuilder, app: &GameAppState) {
             .with_children(|row| {
                 spawn_btn(
                     row,
-                    "Rematch",
+                    if matches!(vs.mode, MatchMode::LanHost | MatchMode::LanGuest) {
+                        "Return to LAN lobby"
+                    } else {
+                        "Rematch"
+                    },
                     UiAction::VictoryButton(VictoryButton::Rematch),
                     Color::srgb(0.20, 0.46, 0.28),
                     vs.selected_button() == VictoryButton::Rematch,
@@ -3362,6 +3000,24 @@ fn build_match_ui(
         } else {
             return;
         };
+
+    {
+        let status = if app.profile.play_timer.needs_idle_prompt() {
+            "Still playing? Make a move to keep earning booster time."
+        } else if app.profile.play_timer.idle_secs >= 120 {
+            "Booster timer paused. Make a move to resume."
+        } else {
+            &app.status_banner
+        };
+        root.spawn((
+            Text::new(status),
+            TextFont {
+                font_size: 14.0,
+                ..default()
+            },
+            TextColor(Color::WHITE),
+        ));
+    }
 
     // Preload card art handles for hand + battlefield
     let mut art_map: HashMap<String, Handle<Image>> = HashMap::new();

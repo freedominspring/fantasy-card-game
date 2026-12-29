@@ -19,6 +19,7 @@ pub mod layout;
 pub mod platform;
 pub mod polish;
 pub mod profile;
+pub mod quests;
 pub mod screens;
 
 use crate::anim::{event_to_animation, ActiveAnimation};
