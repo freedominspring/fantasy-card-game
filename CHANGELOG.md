@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-28
+### Added
+- **LAN Multiplayer Lobby & Live Transport (`fcg-net::transport`, `fcg-client::lan_session`):** Real same-network UDP broadcast discovery (`41900`) + non-blocking TCP P2P host/guest sessions (`41901`) on Android and Windows, with strict `VersionIdentity` handshake. Incompatible peers remain visible in the lobby greyed out with their version label and exact mismatch reason.
+- **LAN Head-to-Head Matches & Atomic Trading UI:** Host-authoritative head-to-head LAN matches via `PlayerView` state sync, plus interactive two-phase atomic LAN trading (offer -> lock -> confirm -> atomic commit) enforcing card ownership, rejecting duplicate serials, appending to the hash-chained `TradeLedger`, and strictly preserving per-device supply/mint caps.
+- **Campaign Mode, XP & Levels:** Playable 6-chapter campaign (`Prologue` + 5 faction chapters) with chapter unlocks, XP & level progression, boss bonus boosters, and persistent local `PlayerProfile`.
+- **Collection, Deck Builder & Per-Card Supply Caps:** Filterable 1,000-card collection and 40-card deck builder enforcing ownership and max-4-copy rules, with every card displaying its live per-device supply cap (`Supply: remaining/cap` or `Unlimited ∞`).
+- **First-Install Starter Deck & 30-Minute Booster Packs:** Fresh installs automatically generate a randomized, legal, balanced 40-card starter deck; 30 minutes of active play awards a 14-card booster pack openable in the Booster Opening screen.
+- **Bundled Card Art & Reusable Packaging Script (`scripts/package_release.sh`):** Converts finished card faces to crisp `375x525` WebP into a cache outside Git and bundles them directly into release APK and Windows zip archives (zero art binaries in Git), seamlessly falling back to faction placeholders for cards not yet drawn.
+
 ## [0.5.0] - 2026-12-28
 ### Added
 - **Bevy 0.15 + `gilrs` Graphical Client (`fcg-client --features gui --bin fantasy-card-game`):** Playable singleplayer matches vs. Easy/Normal/Hard AI across Portrait Phone, Landscape Phone, Android TV (5% overscan safe area), and Desktop layouts; unified Touch, Mouse/Keyboard, Xbox/Android Gamepad (`gilrs`), and TV Remote controls; runtime card art loader from local `assets/cards/` (excluded from Git) with faction-colored placeholders; and headless `--smoke-test` mode.
