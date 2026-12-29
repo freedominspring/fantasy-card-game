@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.7.1] - 2026-12-28
+### Fixed
+- **LAN guest targeting:** The host now sends the guest's engine-legal actions; the guest picker shows only legal targets, and stale choices are rejected.
+- **Duplicate permanents:** Each battlefield tile, including tokens, is bound to its exact PermanentId. All permanents are rendered instead of only the first eight per side.
+- **Controller and keyboard parity:** A shared focus ring reaches every control on every screen, including the main-menu How to Play button, audio settings, campaign battles, collection, boosters, LAN lobby and trading. Xbox A activates the focused control, and focus is trapped within open overlays.
+- **LAN guest actions:** Guests can activate permanent abilities and attack with all eligible soldiers.
+
+### Added
+- Card inspection with Y or I, inspection of opened booster cards, keyboard and controller scrolling, and paged trading for the entire collection.
+- **All Legal Moves:** A picker for discards, individual attacks, blocks, and other engine-legal moves.
+
 ## [0.7.0] - 2026-12-28
 ### Added
 - **Target-picker overlay:** Playing a targeted spell, Soldier/Relic with an enters-play target, or activating an ability on a battlefield permanent opens a picker listing only engine-legal targets/modes (legal_actions). Works with touch, mouse, and D-pad/arrows + A/Enter; B/Esc cancels. Board permanents that are valid targets are outlined in red.

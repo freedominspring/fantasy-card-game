@@ -139,9 +139,9 @@ impl LanRuntime {
         }
     }
 
-    pub fn sync_host_state(&mut self, state: &GameState) {
+    pub fn sync_host_state(&mut self, db: &CardDatabase, state: &GameState) {
         if self.is_host && self.handshake_ok {
-            let view = PlayerView::from_state(state, PlayerId::P1);
+            let view = PlayerView::from_state_with_actions(db, state, PlayerId::P1);
             let _ = self.send(&NetMessage::StateUpdate {
                 view: Box::new(view),
             });

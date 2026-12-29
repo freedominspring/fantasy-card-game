@@ -40,14 +40,21 @@ fn hand_index_of(action: &Action) -> Option<usize> {
 
 /// Describe a target choice in player-friendly words.
 pub fn describe_target(
-    db: &CardDatabase,
+    _db: &CardDatabase,
     state: &GameState,
     actor: PlayerId,
     t: &TargetChoice,
 ) -> String {
+    describe_target_in(&state.permanents, actor, t)
+}
+
+fn describe_target_in(
+    permanents: &[fcg_core::state::Permanent],
+    actor: PlayerId,
+    t: &TargetChoice,
+) -> String {
     let perm_name = |id: u64| -> String {
-        state
-            .permanents
+        permanents
             .iter()
             .find(|p| p.id == id)
             .map(|p| {
@@ -56,20 +63,20 @@ pub fn describe_target(
                 } else {
                     "enemy"
                 };
-                format!(
-                    "{} ({} {})",
-                    p.name,
-                    side,
-                    if p.card_type == fcg_core::card::CardType::Soldier {
-                        "soldier"
-                    } else {
-                        "permanent"
-                    }
-                )
+                if p.card_type == fcg_core::card::CardType::Soldier {
+                    format!(
+                        "{} ({} soldier {}/{}) [#{id}]",
+                        p.name,
+                        side,
+                        p.base_attack + p.temp_attack,
+                        p.base_health + p.temp_health - p.damage
+                    )
+                } else {
+                    format!("{} ({} permanent) [#{id}]", p.name, side)
+                }
             })
-            .unwrap_or_else(|| format!("permanent #{}", id))
+            .unwrap_or_else(|| format!("permanent #{id}"))
     };
-    let _ = db;
     match t {
         TargetChoice::None => "No target".to_string(),
         TargetChoice::Permanent(id) => perm_name(*id),
@@ -86,18 +93,17 @@ pub fn describe_target(
 }
 
 fn option_for(
-    db: &CardDatabase,
-    state: &GameState,
+    permanents: &[fcg_core::state::Permanent],
     actor: PlayerId,
     action: Action,
 ) -> TargetOption {
     let mut label = match target_of(&action) {
-        Some(t) => describe_target(db, state, actor, t),
+        Some(t) => describe_target_in(permanents, actor, t),
         None => match &action {
             Action::EquipGear { soldier_id, .. } => {
                 format!(
                     "Equip onto {}",
-                    describe_target(db, state, actor, &TargetChoice::Permanent(*soldier_id))
+                    describe_target_in(permanents, actor, &TargetChoice::Permanent(*soldier_id))
                 )
             }
             Action::ActivateMend { .. } => "Mend (clear all damage)".to_string(),
@@ -162,7 +168,7 @@ pub fn hand_card_options(
                 | Action::CastSpell { hand_index: hi, .. } => *hi = hand_index,
                 _ => {}
             }
-            option_for(db, state, actor, a)
+            option_for(&state.permanents, actor, a)
         })
         .collect()
 }
@@ -188,11 +194,174 @@ pub fn permanent_options(
             Action::EquipGear { gear_id, .. } => *gear_id == permanent_id,
             _ => false,
         })
-        .map(|a| option_for(db, state, actor, a))
+        .map(|a| option_for(&state.permanents, actor, a))
+        .collect()
+}
+
+/// Battlefield entries for one controller, preserving each permanent's identity.
+pub fn battlefield_entries(
+    permanents: &[fcg_core::state::Permanent],
+    controller: PlayerId,
+) -> Vec<(u64, String)> {
+    permanents
+        .iter()
+        .filter(|p| p.controller == controller)
+        .map(|p| (p.id, p.card_id.clone()))
+        .collect()
+}
+
+/// Guest hand-card choices, built only from the legal actions sent by the host.
+pub fn guest_hand_card_options(view: &fcg_net::PlayerView, hand_index: usize) -> Vec<TargetOption> {
+    let actor = view.viewer;
+    if view.priority_player != actor || view.result.is_some() {
+        return Vec::new();
+    }
+    let Some(card_id) = view.my_hand.get(hand_index) else {
+        return Vec::new();
+    };
+    let first_idx = view
+        .my_hand
+        .iter()
+        .position(|c| c == card_id)
+        .unwrap_or(hand_index);
+    view.legal_actions
+        .iter()
+        .cloned()
+        .filter_map(|mut a| {
+            let hi = match &mut a {
+                Action::PlayLand { hand_index: hi }
+                | Action::PlaySoldier { hand_index: hi, .. }
+                | Action::PlayRelic { hand_index: hi, .. }
+                | Action::CastSpell { hand_index: hi, .. } => hi,
+                _ => return None,
+            };
+            if *hi != first_idx {
+                return None;
+            }
+            *hi = hand_index;
+            Some(option_for(&view.permanents, actor, a))
+        })
+        .collect()
+}
+
+/// Guest ability choices for one exact permanent, from the host's legal actions.
+pub fn guest_permanent_options(view: &fcg_net::PlayerView, permanent_id: u64) -> Vec<TargetOption> {
+    if view.priority_player != view.viewer || view.result.is_some() {
+        return Vec::new();
+    }
+    view.legal_actions
+        .iter()
+        .filter(|a| match a {
+            Action::ActivateAbility {
+                permanent_id: p, ..
+            }
+            | Action::ActivateMend { permanent_id: p } => *p == permanent_id,
+            Action::EquipGear { gear_id, .. } => *gear_id == permanent_id,
+            _ => false,
+        })
+        .cloned()
+        .map(|a| option_for(&view.permanents, view.viewer, a))
         .collect()
 }
 
 /// True when the options require the player to choose (more than one choice, or a real target).
+pub fn action_target(action: &Action) -> Option<&TargetChoice> {
+    target_of(action)
+}
+
+/// Whether an action remains legal in the latest host-provided guest view.
+pub fn guest_action_is_legal(view: &fcg_net::PlayerView, action: &Action) -> bool {
+    if view.priority_player != view.viewer || view.result.is_some() {
+        return false;
+    }
+    if view.legal_actions.contains(action) {
+        return true;
+    }
+    hand_index_of(action).is_some_and(|i| {
+        guest_hand_card_options(view, i)
+            .iter()
+            .any(|o| &o.action == action)
+    })
+}
+
+/// Every engine-legal move, including discards and individual combat choices.
+pub fn all_move_options(
+    db: &CardDatabase,
+    permanents: &[fcg_core::state::Permanent],
+    hand: &[String],
+    actor: PlayerId,
+    actions: Vec<Action>,
+) -> Vec<TargetOption> {
+    let card = |i: usize| {
+        hand.get(i)
+            .and_then(|id| db.get(id))
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("Card {}", i + 1))
+    };
+    let perm = |id: u64| describe_target_in(permanents, actor, &TargetChoice::Permanent(id));
+    actions
+        .into_iter()
+        .filter(|a| !matches!(a, Action::Concede))
+        .map(|a| {
+            let mut o = option_for(permanents, actor, a.clone());
+            o.label = match &a {
+                Action::PlayLand { hand_index } => format!("Play {}", card(*hand_index)),
+                Action::PlaySoldier {
+                    hand_index, target, ..
+                }
+                | Action::PlayRelic {
+                    hand_index, target, ..
+                }
+                | Action::CastSpell {
+                    hand_index, target, ..
+                } => {
+                    if *target == TargetChoice::None && o.label == "No target" {
+                        format!("Play {}", card(*hand_index))
+                    } else {
+                        format!("Play {} -> {}", card(*hand_index), o.label)
+                    }
+                }
+                Action::ActivateAbility { permanent_id, .. } => {
+                    format!("{}: activate -> {}", perm(*permanent_id), o.label)
+                }
+                Action::ActivateMend { permanent_id } => format!("Mend {}", perm(*permanent_id)),
+                Action::EquipGear { gear_id, .. } => {
+                    format!("{}: {}", perm(*gear_id), o.label)
+                }
+                Action::DeclareAttackers { attackers } => {
+                    if attackers.is_empty() {
+                        "Attack with none".into()
+                    } else {
+                        format!(
+                            "Attack with {}",
+                            attackers
+                                .iter()
+                                .map(|id| perm(*id))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
+                }
+                Action::DeclareBlockers { assignments } => {
+                    if assignments.is_empty() {
+                        "No blocks".into()
+                    } else {
+                        assignments
+                            .iter()
+                            .map(|(b, a)| format!("{} blocks {}", perm(*b), perm(*a)))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    }
+                }
+                Action::PassPriority => "Pass priority".into(),
+                Action::DiscardCard { hand_index } => format!("Discard {}", card(*hand_index)),
+                other => format!("{:?}", other),
+            };
+            o
+        })
+        .collect()
+}
+
 pub fn needs_picker(options: &[TargetOption]) -> bool {
     if options.len() > 1 {
         return true;

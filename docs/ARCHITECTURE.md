@@ -65,3 +65,7 @@
 ### v0.7.0 Additions
 - crates/client/src/polish.rs: pure, unit-tested helpers for target options, numpad, Bezier splines, particles, tutorial steps, and auto-pass.
 - crates/client/src/app.rs: target picker, tutorial and zoom overlays, FX layer, phase strip, numpad UI.
+
+### v0.7.1 Additions
+- crates/net/src/lib.rs: PlayerView::from_state_with_actions attaches the viewer's legal actions only when that viewer has priority.
+- crates/client/src/app/navigation.rs: universal focus navigation discovers every rendered UiAction and dispatches controller and keyboard activation through the same handler as touch and mouse input.
