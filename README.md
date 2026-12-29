@@ -4,6 +4,17 @@
 
 An **offline-first, cross-platform (Windows & Android / Android TV) fantasy trading card game** written in Rust — 1,000 data-driven cards, zero microtransactions, a 10-year per-set progression economy, smart Determinized MCTS AI, and local LAN P2P duels & atomic card trading.
 
+## Animated table
+
+Version 0.8.0 uses Bevy to animate the hand, battlefield, spells, combat, pack reveals and match results. Rotate a phone during a match or resize the desktop window. Portrait and landscape use separate table paintings and the same live match.
+
+- Tap or click a hand card to play it. You can also drag it upward to play. Pull it sideways or downward to cancel.
+- Hold a hand card still for about half a second and release to inspect it. Keyboard and gamepad users can press I or Y on a focused card.
+- Use **Moves** for the complete set of legal actions. The active player, priority and battle phase appear on the center strip.
+- In **Settings**, choose **Motion · Reduced** to skip dramatic effects and show rewards immediately. Your profile remembers this setting.
+
+The menu, board and typefaces are embedded in the client. The [card pack](art/README.md) provides all 1,000 faces separately for local builds. The Windows and Android release packages include the pack.
+
 ## Download
 Pre-built **Android (`.apk`)** and **Windows x64 (`.zip`)** releases (with `SHA256SUMS.txt`) are published on the **[GitHub Releases](https://github.com/freedominspring/fantasy-card-game/releases)** page.
 

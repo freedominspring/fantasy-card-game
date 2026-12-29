@@ -960,6 +960,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_asset::<Image>()
+            .init_resource::<theater::Art>()
             .add_event::<AppExit>()
             .insert_resource(fixture())
             .add_systems(

@@ -8,6 +8,7 @@ fn harness() -> App {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
         .init_asset::<Image>()
+        .init_resource::<theater::Art>()
         .init_resource::<ButtonInput<KeyCode>>()
         .add_event::<AppExit>()
         .insert_resource(state)
@@ -506,6 +507,8 @@ fn finish_summary(app: &mut App) {
 #[test]
 fn controller_and_keyboard_activate_existing_screen_controls() {
     let mut app = harness();
+    focus(&mut app, UiAction::ToggleSettings, true);
+    pad(&mut app, GamepadButton::South);
     focus(&mut app, UiAction::AdjustMaster(-0.1), true);
     let before = app
         .world()
@@ -521,6 +524,9 @@ fn controller_and_keyboard_activate_existing_screen_controls() {
             < before
     );
 
+    if st(&mut app).show_settings {
+        key(&mut app, KeyCode::Escape);
+    }
     focus(&mut app, UiAction::OpenCollection, false);
     key(&mut app, KeyCode::Enter);
     assert_eq!(
@@ -915,9 +921,12 @@ fn campaign_decks_and_quest_claims_are_applied_once() {
 fn opponent_draw_does_not_expose_private_card_names() {
     let mut app = harness();
     let mut a = st(&mut app);
-    a.spawn_event_fx(&GameEvent::CardDrawn {
-        player: PlayerId::P1,
-        card_id: "0001".into(),
-    });
-    assert_eq!(a.travels.last().unwrap().label, "Card drawn");
+    cinematics::enqueue(
+        &mut a,
+        &GameEvent::CardDrawn {
+            player: PlayerId::P1,
+            card_id: "0001".into(),
+        },
+    );
+    assert_eq!(a.cinema.last_face(), None);
 }

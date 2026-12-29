@@ -10,3 +10,7 @@
 *.mp3 filter=lfs diff=lfs merge=lfs -text
 *.flac filter=lfs diff=lfs merge=lfs -text
 *.mp4 filter=lfs diff=lfs merge=lfs -text
+
+# Compile small client textures into the binaries even in source archives without LFS.
+crates/client/ui/*.webp -filter -diff -merge -text
+crates/client/ui/*.png -filter -diff -merge -text

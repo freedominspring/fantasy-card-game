@@ -4,6 +4,8 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [0.8.0] - Unreleased
 
+- Added a responsive animated tabletop, hand gestures, combat and damage effects, pack reveals, animated results and a saved reduced-motion option. Added Android TV native button support and a card inspector for the collection.
+
 - Completed the 1,000-face card pack and filled the 58 missing descriptions and illustration briefs. Added the composer, launcher artwork, pack installer and checksums.
 - Fixed combat response windows, multi-target spells, damage assignment and event logging. Changed 0666, 0682, 0795 and 0819 to Replies.
 - Added offline daily quests, a weekly track, saved deck copies, editable names, ownership checks, card locks, collection filters and auto-fill.

@@ -1,10 +1,9 @@
-//! Fantasy Card Game — Bevy 0.15 + gilrs Cross-Platform Graphical Client (v0.6.0).
+//! Fantasy Card Game — Bevy 0.15 + gilrs Cross-Platform Graphical Client.
 //!
 //! By Melodium House (https://MelodiumHouse.com) — MIT License.
 //! Supports Touch, Mouse & Keyboard, Xbox/Android Gamepad (gilrs), and Android TV Remote
 //! across Portrait Phone, Landscape Phone, Android TV, and Desktop layouts.
 
-use crate::anim::{event_to_animation, ActiveAnimation};
 use crate::audio::{event_to_sfx, AudioSettings, SfxBank};
 use crate::credits::{open_credits_url, CreditsData};
 use crate::input::{
@@ -13,8 +12,8 @@ use crate::input::{
 use crate::lan_session::{apply_local_trade_commit, LanEvent, LanRuntime};
 use crate::layout::{DeviceFormFactor, LayoutProfile, LayoutSpec};
 use crate::polish::{
-    burst, hand_card_options, needs_picker, permanent_options, should_auto_pass, step_particles,
-    FxStyle, NumpadKey, Particle, TargetOption, TravelFx, TUTORIAL_STEPS,
+    hand_card_options, needs_picker, permanent_options, should_auto_pass, NumpadKey, TargetOption,
+    TUTORIAL_STEPS,
 };
 use crate::profile::{PlayerProfile, BOOSTER_INTERVAL_SECS};
 use crate::screens::{
@@ -39,10 +38,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
+mod board;
+mod celebration;
+mod cinematics;
 mod decks;
 mod lan;
 mod navigation;
 mod rewards;
+mod theater;
 
 #[cfg(test)]
 mod tests;
@@ -78,8 +81,8 @@ pub fn run_app(form_factor: DeviceFormFactor, win_size: Option<(f32, f32)>) {
         file_path: card_directory().to_string_lossy().into_owned(),
         ..default()
     });
-    App::new()
-        .add_plugins(plugins)
+    let mut game = App::new();
+    game.add_plugins(plugins)
         .insert_resource(ClearColor(Color::srgb(0.08, 0.09, 0.13)))
         .insert_resource(GameAppState::new(form_factor, win_w as u32, win_h as u32))
         .add_systems(Startup, setup_scene)
@@ -96,15 +99,18 @@ pub fn run_app(form_factor: DeviceFormFactor, win_size: Option<(f32, f32)>) {
                 step_ai_lan_and_events,
                 step_fx_and_auto_pass,
                 rebuild_ui_when_dirty,
-                render_fx_layer,
                 navigation::render_focus,
             )
                 .chain(),
-        )
-        .run();
+        );
+    theater::install(&mut game);
+    board::install(&mut game);
+    cinematics::install(&mut game);
+    celebration::install(&mut game);
+    game.run();
 }
 
-/// Pure headless smoke test verifying all v0.6.0 client subsystems without requiring a GPU/window.
+/// Exercise core game flows without a GPU or window.
 pub fn run_headless_smoke_test() {
     let db = CardDatabase::from_json(CARDS_JSON).expect("cards.json must load");
     let credits = CreditsData::load_default();
@@ -187,7 +193,9 @@ struct GameAppState {
     ai_rng: GameRng,
     ai_cooldown: f32,
     active_play_accum: f32,
-    active_animations: Vec<ActiveAnimation>,
+    cinema: cinematics::Timeline,
+    reduced_motion: bool,
+    show_settings: bool,
     pending_sfx: Vec<String>,
     victory_state: Option<VictoryScreenState>,
     campaign_ui: CampaignScreenState,
@@ -212,9 +220,6 @@ struct GameAppState {
     tutorial_open: bool,
     tutorial_step: usize,
     show_deep_hint: bool,
-    travels: Vec<TravelFx>,
-    particles: Vec<Particle>,
-    fx_seed: u64,
     viewport: (f32, f32),
     nav: navigation::FocusNav,
     trade_page: usize,
@@ -244,6 +249,7 @@ impl GameAppState {
             credits,
             sfx_bank,
             audio_settings: profile.audio_settings,
+            reduced_motion: profile.reduced_motion,
             save_error: profile.save_warning().map(str::to_owned),
             reward_summary: String::new(),
             profile,
@@ -263,7 +269,8 @@ impl GameAppState {
             ),
             ai_cooldown: 0.0,
             active_play_accum: 0.0,
-            active_animations: Vec::new(),
+            cinema: cinematics::Timeline::default(),
+            show_settings: false,
             pending_sfx: Vec::new(),
             victory_state: None,
             campaign_ui: CampaignScreenState::default(),
@@ -285,9 +292,6 @@ impl GameAppState {
             tutorial_open,
             tutorial_step: 0,
             show_deep_hint: false,
-            travels: Vec::new(),
-            particles: Vec::new(),
-            fx_seed: 0x9E37_79B9,
             viewport: (w as f32, h as f32),
             nav: navigation::FocusNav::default(),
             trade_page: 0,
@@ -326,13 +330,11 @@ impl GameAppState {
         self.match_state = Some(state);
         self.active_play_accum = 0.;
         self.profile.play_timer.current_match_secs = 0;
-        self.travels.clear();
-        self.particles.clear();
+        self.cinema.clear();
         self.match_started_at = Some(Instant::now());
         self.picker = None;
         self.profile.play_timer.record_action();
         self.victory_state = None;
-        self.active_animations.clear();
         self.pending_sfx.push("turn_start".into());
         self.screen = AppScreen::Match;
         self.status_banner = match mode {
@@ -370,13 +372,11 @@ impl GameAppState {
         self.match_state = Some(state);
         self.active_play_accum = 0.;
         self.profile.play_timer.current_match_secs = 0;
-        self.travels.clear();
-        self.particles.clear();
+        self.cinema.clear();
         self.match_started_at = Some(Instant::now());
         self.picker = None;
         self.profile.play_timer.record_action();
         self.victory_state = None;
-        self.active_animations.clear();
         self.pending_sfx.push("turn_start".into());
         self.screen = AppScreen::Match;
         self.status_banner = format!(
@@ -440,70 +440,10 @@ impl GameAppState {
                     continue;
                 }
                 let faction = infer_faction(&self.db, &ev);
-                self.active_animations.push(ActiveAnimation {
-                    spec: event_to_animation(&ev),
-                    elapsed_secs: 0.0,
-                });
                 self.pending_sfx
                     .push(event_to_sfx(&ev, faction).to_string());
-                self.spawn_event_fx(&ev);
+                cinematics::enqueue(self, &ev);
             }
-        }
-    }
-
-    /// Spawn card-travel splines and particle bursts for attacks, spells, summons, draws, destruction.
-    fn spawn_event_fx(&mut self, ev: &GameEvent) {
-        let (vw, vh) = self.viewport;
-        let style = match ev {
-            GameEvent::CombatDeclared { .. } | GameEvent::DamageDealt { .. } => {
-                Some(FxStyle::Attack)
-            }
-            GameEvent::StackPushed { .. } | GameEvent::StackResolved { .. } => Some(FxStyle::Spell),
-            GameEvent::PermanentDestroyed { .. } => Some(FxStyle::Destroy),
-            GameEvent::PermanentEnteredPlay { .. } | GameEvent::TokenCreated { .. } => {
-                Some(FxStyle::Summon)
-            }
-            GameEvent::CardDrawn { .. } | GameEvent::LandPlayed { .. } => Some(FxStyle::Draw),
-            _ => None,
-        };
-        let Some(style) = style else { return };
-        let label = match ev {
-            GameEvent::CardDrawn { player, .. } if *player != self.local_actor() => {
-                "Card drawn".into()
-            }
-            GameEvent::StackPushed { card_id, .. }
-            | GameEvent::StackResolved { card_id, .. }
-            | GameEvent::PermanentEnteredPlay { card_id, .. }
-            | GameEvent::PermanentDestroyed { card_id, .. }
-            | GameEvent::CardDrawn { card_id, .. }
-            | GameEvent::LandPlayed { card_id, .. } => self
-                .db
-                .get(card_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_default(),
-            GameEvent::TokenCreated { token_name, .. } => token_name.clone(),
-            GameEvent::CombatDeclared { .. } => "Attack!".into(),
-            GameEvent::DamageDealt { .. } => "Hit!".into(),
-            _ => String::new(),
-        };
-        let (from, to) = match style {
-            FxStyle::Attack => ((vw * 0.5, vh * 0.62), (vw * 0.5, vh * 0.16)),
-            FxStyle::Spell => ((vw * 0.35, vh * 0.88), (vw * 0.62, vh * 0.38)),
-            FxStyle::Destroy => ((vw * 0.55, vh * 0.40), (vw * 0.55, vh * 0.40)),
-            FxStyle::Summon => ((vw * 0.30, vh * 0.90), (vw * 0.45, vh * 0.62)),
-            FxStyle::Draw => ((vw * 0.92, vh * 0.50), (vw * 0.50, vh * 0.90)),
-        };
-        if style != FxStyle::Destroy {
-            self.travels.push(TravelFx::new(style, label, from, to));
-        }
-        self.fx_seed = self
-            .fx_seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1);
-        self.particles.extend(burst(style, to, self.fx_seed));
-        if self.particles.len() > 400 {
-            let drop = self.particles.len() - 400;
-            self.particles.drain(0..drop);
         }
     }
 
@@ -547,6 +487,8 @@ enum UiAction {
     OpenCredits,
     OpenCreditsUrl,
     BackToMenu,
+    ToggleSettings,
+    ToggleMotion,
     ToggleMute,
     AdjustMaster(f32),
     AdjustSfx(f32),
@@ -1181,9 +1123,6 @@ fn numpad_press(app: &mut GameAppState, key: NumpadKey) {
     app.dirty = true;
 }
 
-#[derive(Component)]
-struct FxLayer;
-
 /// Track mouse hover / touch-hold over card buttons to show the zoom preview.
 fn track_card_hover(
     interactions: Query<(&Interaction, &UiAction), Changed<Interaction>>,
@@ -1239,34 +1178,12 @@ fn track_card_hover(
     }
 }
 
-/// Advance splines/particles and run Arena-style auto-pass.
+/// Preserve presentation time without changing legal actions or the simulation.
 fn step_fx_and_auto_pass(time: Res<Time>, mut app: ResMut<GameAppState>) {
     let dt = time.delta_secs();
-    let had_fx = !app.travels.is_empty() || !app.particles.is_empty();
-    for t in &mut app.travels {
-        t.elapsed += dt;
+    if !app.reduced_motion && app.cinema.busy() {
+        return;
     }
-    // Burst particles when a travelling card/bolt lands.
-    let landed: Vec<(FxStyle, (f32, f32))> = app
-        .travels
-        .iter()
-        .filter(|t| t.done())
-        .map(|t| (t.style, t.to))
-        .collect();
-    app.travels.retain(|t| !t.done());
-    for (style, at) in landed {
-        app.fx_seed = app
-            .fx_seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(7);
-        let seed = app.fx_seed;
-        app.particles.extend(burst(style, at, seed));
-    }
-    step_particles(&mut app.particles, dt);
-    if had_fx {
-        app.dirty = true;
-    }
-
     if app.screen == AppScreen::Match && app.auto_pass && app.picker.is_none() && !app.tutorial_open
     {
         app.auto_pass_cooldown -= dt;
@@ -1294,100 +1211,20 @@ fn step_fx_and_auto_pass(time: Res<Time>, mut app: ResMut<GameAppState>) {
     }
 }
 
-/// Draw travelling cards/bolts and particles on an absolute overlay layer.
-fn render_fx_layer(
-    mut commands: Commands,
-    existing: Query<Entity, With<FxLayer>>,
-    app: Res<GameAppState>,
-) {
-    if app.travels.is_empty() && app.particles.is_empty() && existing.is_empty() {
-        return;
-    }
-    for e in &existing {
-        commands.entity(e).despawn_recursive();
-    }
-    if app.screen != AppScreen::Match || (app.travels.is_empty() && app.particles.is_empty()) {
-        return;
-    }
-    commands
-        .spawn((
-            FxLayer,
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                top: Val::Px(0.0),
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                ..default()
-            },
-            ZIndex(50),
-        ))
-        .with_children(|layer| {
-            for t in &app.travels {
-                let (x, y) = t.position();
-                let [r, g, b] = t.style.color();
-                let fade = 1.0 - (t.progress() - 0.8).max(0.0) * 4.0;
-                let (w, h) = if t.style == FxStyle::Spell {
-                    (26.0, 26.0)
-                } else {
-                    (64.0, 90.0)
-                };
-                layer
-                    .spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: Val::Px(x - w / 2.0),
-                            top: Val::Px(y - h / 2.0),
-                            width: Val::Px(w),
-                            height: Val::Px(h),
-                            border: UiRect::all(Val::Px(2.0)),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(r, g, b, 0.85 * fade.max(0.0))),
-                        BorderColor(Color::srgba(1.0, 1.0, 1.0, 0.8 * fade.max(0.0))),
-                    ))
-                    .with_children(|c| {
-                        if t.style != FxStyle::Spell {
-                            c.spawn((
-                                Text::new(t.label.clone()),
-                                TextFont {
-                                    font_size: 9.0,
-                                    ..default()
-                                },
-                                TextColor(Color::WHITE),
-                            ));
-                        }
-                    });
-            }
-            for p in &app.particles {
-                let a = (p.life / p.max_life).clamp(0.0, 1.0);
-                layer.spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: Val::Px(p.x),
-                        top: Val::Px(p.y),
-                        width: Val::Px(p.size),
-                        height: Val::Px(p.size),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(p.color[0], p.color[1], p.color[2], a)),
-                ));
-            }
-        });
-}
-
 fn handle_ui_button_clicks(
     mut interactions: Query<(&Interaction, &UiAction), Changed<Interaction>>,
     mut app: ResMut<GameAppState>,
     mut exit_writer: EventWriter<AppExit>,
     mouse: Option<Res<ButtonInput<MouseButton>>>,
+    drag: Option<Res<board::Drag>>,
 ) {
     let queued = std::mem::take(&mut app.nav.pending);
     let mut pending: Vec<(UiAction, bool)> = queued.into_iter().map(|a| (a, false)).collect();
     for (interaction, action) in &mut interactions {
         if *interaction == Interaction::Pressed {
+            if drag.is_some() && matches!(action, UiAction::PlayHandCard(_)) {
+                continue;
+            }
             pending.push((action.clone(), true));
         }
     }
@@ -1497,7 +1334,20 @@ fn handle_ui_button_clicks(
                     app.leave_lan("Disconnected from LAN session.".into());
                 }
                 app.screen = AppScreen::MainMenu;
+                app.show_settings = false;
+                app.cinema.clear();
                 app.picker = None;
+                app.dirty = true;
+            }
+            UiAction::ToggleSettings => {
+                app.show_settings = !app.show_settings;
+                app.nav.key = None;
+                app.dirty = true;
+            }
+            UiAction::ToggleMotion => {
+                app.reduced_motion = !app.reduced_motion;
+                app.profile.reduced_motion = app.reduced_motion;
+                app.persist();
                 app.dirty = true;
             }
             UiAction::ToggleMute => {
@@ -1813,16 +1663,6 @@ fn step_ai_lan_and_events(
 ) {
     let dt = time.delta_secs();
 
-    // Tick active animations
-    let before_anim = app.active_animations.len();
-    for a in &mut app.active_animations {
-        a.elapsed_secs += dt;
-    }
-    app.active_animations.retain(|a| !a.is_done());
-    if app.active_animations.len() != before_anim {
-        app.dirty = true;
-    }
-
     if let Some(vs) = &mut app.victory_state {
         vs.celebration_elapsed_secs += dt;
     }
@@ -1867,8 +1707,9 @@ fn step_ai_lan_and_events(
         }
     }
 
-    // Step AI when it's P1's priority during an AI or Campaign match
+    // Let the player see the impact of each move before the next automated action.
     if app.screen == AppScreen::Match
+        && (app.reduced_motion || !app.cinema.busy())
         && !matches!(app.match_mode, MatchMode::LanHost | MatchMode::LanGuest)
     {
         app.ai_cooldown -= dt;
@@ -2004,6 +1845,8 @@ fn spawn_btn(parent: &mut ChildBuilder, label: &str, action: UiAction, bg: Color
                 align_items: AlignItems::Center,
                 ..default()
             },
+            theater::ButtonSpring::new(bg),
+            BorderRadius::all(Val::Px(5.)),
             BackgroundColor(bg),
             BorderColor(border),
         ))
@@ -2024,6 +1867,7 @@ fn rebuild_ui_when_dirty(
     existing: Query<Entity, With<UiRoot>>,
     asset_server: Res<AssetServer>,
     images: Res<Assets<Image>>,
+    art: Res<theater::Art>,
     mut app: ResMut<GameAppState>,
 ) {
     navigation::sync(&mut app);
@@ -2059,18 +1903,20 @@ fn rebuild_ui_when_dirty(
             navigation::saved_scroll(&app, 0),
         ))
         .with_children(|root| match screen {
-            AppScreen::MainMenu => build_main_menu_ui(root, &app),
+            AppScreen::MainMenu => theater::menu(root, &app, &art),
             AppScreen::Quests => rewards::build_quests_ui(root, &app),
             AppScreen::Campaign => build_campaign_ui(root, &app),
             AppScreen::CollectionDeckBuilder => {
                 decks::build_collection_ui(root, &mut app, &asset_server, &images)
             }
-            AppScreen::BoosterOpening => build_booster_ui(root, &mut app, &asset_server, &images),
+            AppScreen::BoosterOpening => {
+                celebration::build_booster_ui(root, &mut app, &asset_server, &images, &art)
+            }
             AppScreen::LanLobby => build_lan_lobby_ui(root, &app),
             AppScreen::LanTrade => build_lan_trade_ui(root, &app),
             AppScreen::Credits => build_credits_ui(root, &app),
-            AppScreen::VictorySummary => build_victory_ui(root, &app),
-            AppScreen::Match => build_match_ui(root, &mut app, &asset_server, &images),
+            AppScreen::VictorySummary => celebration::build_victory_ui(root, &app, &art),
+            AppScreen::Match => board::build_match_ui(root, &mut app, &asset_server, &images, &art),
         });
 
     if let Some(card_id) = app.hovered_card.clone() {
@@ -2078,11 +1924,15 @@ fn rebuild_ui_when_dirty(
             // Show the full resolution face when explicitly inspecting a card.
             // Keep a compact hover preview during a match.
             let max_width = if app.nav.inspecting { 375.0 } else { 230.0 };
-            let art_width = (app.viewport.0 - 52.)
-                .min((app.viewport.1 - 250.) / 1.4)
-                .clamp(90., max_width);
+            let wide = app.viewport.1 < 540. && app.viewport.0 >= 510.;
+            let art_width = if wide {
+                ((app.viewport.1 - 52.) / 1.4).min(app.viewport.0 - 278.)
+            } else {
+                (app.viewport.0 - 52.).min((app.viewport.1 - 250.) / 1.4)
+            }
+            .clamp(90., max_width);
             commands
-                .spawn(zoom_preview_bundle(art_width))
+                .spawn(zoom_preview_bundle(art_width, wide))
                 .with_children(|z| {
                     build_zoom_preview(z, &mut app, &asset_server, &images, &card_id, art_width)
                 });
@@ -2098,160 +1948,6 @@ fn rebuild_ui_when_dirty(
             .spawn((overlay_bundle(0.82), GlobalZIndex(100)))
             .with_children(|o| build_tutorial_overlay(o, &app));
     }
-}
-
-fn build_main_menu_ui(root: &mut ChildBuilder, app: &GameAppState) {
-    let timer_min = app.profile.booster_timer_secs() / 60;
-    let timer_sec = app.profile.booster_timer_secs() % 60;
-    let pending_packs = app.profile.total_pending_boosters();
-
-    root.spawn(Node {
-        flex_direction: FlexDirection::Column,
-        align_items: AlignItems::Center,
-        row_gap: Val::Px(6.0),
-        ..default()
-    })
-    .with_children(|col| {
-        col.spawn((
-            Text::new("FANTASY CARD GAME"),
-            TextFont {
-                font_size: 36.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.96, 0.86, 0.52)),
-        ));
-        col.spawn((
-            Text::new(format!(
-                "v{}  |  {}  |  Level {} ({}/{} XP)  |  Deck: {} cards  |  Booster Timer: {:02}:{:02}/30:00 ({} ready)",
-                app.lan.local_version.game_semver,
-                app.credits.studio_line,
-                app.profile.progress.level,
-                app.profile.progress.xp_in_level,
-                xp_for_level(app.profile.progress.level),
-                app.profile.active_deck.len(),
-                timer_min,
-                timer_sec,
-                pending_packs
-            )),
-            TextFont {
-                font_size: 14.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.80, 0.84, 0.92)),
-        ));
-
-        col.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            justify_content: JustifyContent::Center,
-            margin: UiRect::top(Val::Px(12.0)),
-            ..default()
-        })
-        .with_children(|row| {
-            let items: Vec<(String, UiAction, Color)> = vec![
-                (
-                    "Campaign (XP & Levels)".into(),
-                    UiAction::OpenCampaign,
-                    Color::srgb(0.24, 0.42, 0.62),
-                ),
-                (
-                    "Quick AI: Easy".into(),
-                    UiAction::StartMatch(Difficulty::Easy),
-                    Color::srgb(0.18, 0.46, 0.28),
-                ),
-                (
-                    "Quick AI: Normal".into(),
-                    UiAction::StartMatch(Difficulty::Normal),
-                    Color::srgb(0.22, 0.36, 0.54),
-                ),
-                (
-                    "Quick AI: Hard".into(),
-                    UiAction::StartMatch(Difficulty::Hard),
-                    Color::srgb(0.54, 0.22, 0.20),
-                ),
-                (
-                    "LAN Multiplayer & Trade".into(),
-                    UiAction::OpenLanLobby,
-                    Color::srgb(0.46, 0.30, 0.58),
-                ),
-                (
-                    format!("Collection & Deck ({} owned)", app.profile.collection.owned.len()),
-                    UiAction::OpenCollection,
-                    Color::srgb(0.48, 0.38, 0.18),
-                ),
-                (
-                    format!("Booster Packs ({} ready)", pending_packs),
-                    UiAction::OpenBoosters,
-                    Color::srgb(0.56, 0.36, 0.14),
-                ),
-                (
-                    format!("Quests ({} XP ready)",app.profile.quests.pending_xp),
-                    UiAction::OpenQuests,
-                    Color::srgb(0.36,0.30,0.57),
-                ),
-                (
-                    "How to Play (Tutorial)".into(),
-                    UiAction::OpenTutorial,
-                    Color::srgb(0.22, 0.40, 0.46),
-                ),
-                (
-                    "Credits".into(),
-                    UiAction::OpenCredits,
-                    Color::srgb(0.30, 0.32, 0.42),
-                ),
-                (
-                    if app.audio_settings.muted {
-                        "Audio: MUTED".into()
-                    } else {
-                        format!("Audio: ON ({}%)", (app.audio_settings.master_volume * 100.0) as u32)
-                    },
-                    UiAction::ToggleMute,
-                    Color::srgb(0.28, 0.30, 0.36),
-                ),
-                ("Quit".into(), UiAction::QuitApp, Color::srgb(0.36, 0.20, 0.22)),
-            ];
-            for (label, act, bg) in items {
-                spawn_btn(row, &label, act, bg, false);
-            }
-        });
-
-        // Audio sliders + layout preview
-        col.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            justify_content: JustifyContent::Center,
-            margin: UiRect::top(Val::Px(8.0)),
-            ..default()
-        })
-        .with_children(|row| {
-            spawn_btn(row, "Master -", UiAction::AdjustMaster(-0.1), Color::srgb(0.22, 0.24, 0.30), false);
-            spawn_btn(row, "Master +", UiAction::AdjustMaster(0.1), Color::srgb(0.22, 0.24, 0.30), false);
-            spawn_btn(row, "SFX -", UiAction::AdjustSfx(-0.1), Color::srgb(0.22, 0.24, 0.30), false);
-            spawn_btn(row, "SFX +", UiAction::AdjustSfx(0.1), Color::srgb(0.22, 0.24, 0.30), false);
-            spawn_btn(row, "Music -", UiAction::AdjustMusic(-0.1), Color::srgb(0.22, 0.24, 0.30), false);
-            spawn_btn(row, "Music +", UiAction::AdjustMusic(0.1), Color::srgb(0.22, 0.24, 0.30), false);
-            spawn_btn(
-                row,
-                &format!("Layout: {:?}", app.layout.profile),
-                UiAction::CycleLayoutPreview,
-                Color::srgb(0.26, 0.32, 0.42),
-                false,
-            );
-        });
-    });
-
-    root.spawn((
-        Text::new(format!(
-            "{}  |  Input: {:?}  |  Touch / Mouse / Keyboard / Xbox Controller supported",
-            app.save_error.as_deref().unwrap_or(&app.status_banner),
-            app.input_router.mode
-        )),
-        TextFont {
-            font_size: 13.0,
-            ..default()
-        },
-        TextColor(Color::srgb(0.70, 0.74, 0.82)),
-    ));
 }
 
 fn build_campaign_ui(root: &mut ChildBuilder, app: &GameAppState) {
@@ -2378,116 +2074,6 @@ fn build_campaign_ui(root: &mut ChildBuilder, app: &GameAppState) {
         Color::srgb(0.28, 0.30, 0.38),
         false,
     );
-}
-
-fn build_booster_ui(
-    root: &mut ChildBuilder,
-    app: &mut GameAppState,
-    asset_server: &AssetServer,
-    images: &Assets<Image>,
-) {
-    let pending = app.profile.total_pending_boosters();
-    let secs = app.profile.booster_timer_secs();
-    let opened = app.booster_ui.last_opened_cards.clone();
-
-    let mut art_map: HashMap<String, Handle<Image>> = HashMap::new();
-    for inst in &opened {
-        if let Some(h) = try_load_card_art(app, asset_server, images, &inst.card_id) {
-            art_map.insert(inst.card_id.clone(), h);
-        }
-    }
-
-    root.spawn(Node {
-        flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(8.0),
-        ..default()
-    })
-    .with_children(|col| {
-        col.spawn((
-            Text::new(format!(
-                "BOOSTER PACKS (14 Cards / Pack | 1 Pack per 30 Min Active Play)  |  Pending: {}  |  Timer: {:02}:{:02}/30:00",
-                pending,
-                secs / 60,
-                secs % 60
-            )),
-            TextFont { font_size: 20.0, ..default() },
-            TextColor(Color::srgb(0.96, 0.86, 0.52)),
-        ));
-
-        col.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            ..default()
-        })
-        .with_children(|row| {
-            spawn_btn(
-                row,
-                &format!("Open 14-Card Booster Pack ({} ready)", pending),
-                UiAction::CrackBoosterPack,
-                if pending > 0 {
-                    Color::srgb(0.62, 0.40, 0.14)
-                } else {
-                    Color::srgb(0.26, 0.26, 0.30)
-                },
-                pending > 0,
-            );
-            spawn_btn(row, "Back to Main Menu", UiAction::BackToMenu, Color::srgb(0.28, 0.30, 0.38), false);
-        });
-
-        col.spawn((
-            Text::new(&app.booster_ui.status_message),
-            TextFont { font_size: 14.0, ..default() },
-            TextColor(Color::WHITE),
-        ));
-
-        if !opened.is_empty() {
-            col.spawn(Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                ..default()
-            })
-            .with_children(|grid| {
-                for inst in &opened {
-                    if let Some(card) = app.db.get(&inst.card_id) {
-                        let supply = app.profile.format_supply_badge(card);
-                        grid.spawn((
-                            Button,
-                            UiAction::InspectCard(inst.card_id.clone()),
-                            Node {
-                                width: Val::Px(155.0),
-                                padding: UiRect::all(Val::Px(6.0)),
-                                margin: UiRect::all(Val::Px(3.0)),
-                                flex_direction: FlexDirection::Column,
-                                ..default()
-                            },
-                            BackgroundColor(faction_color(card.factions.first().copied())),
-                        ))
-                        .with_children(|c| {
-                            if let Some(h) = art_map.get(&inst.card_id) {
-                                c.spawn((
-                                    ImageNode::new(h.clone()),
-                                    Node {
-                                        width: Val::Px(80.0),
-                                        height: Val::Px(112.0),
-                                        ..default()
-                                    },
-                                ));
-                            }
-                            c.spawn((
-                                Text::new(format!("#{} {} ({:?})", card.id, card.name, card.rarity)),
-                                TextFont { font_size: 12.0, ..default() },
-                                TextColor(Color::WHITE),
-                            ));
-                            c.spawn((
-                                Text::new(supply),
-                                TextFont { font_size: 10.0, ..default() },
-                                TextColor(Color::srgb(0.95, 0.90, 0.65)),
-                            ));
-                        });
-                    }
-                }
-            });
-        }
-    });
 }
 
 fn build_lan_lobby_ui(root: &mut ChildBuilder, app: &GameAppState) {
@@ -2847,547 +2433,6 @@ fn build_credits_ui(root: &mut ChildBuilder, app: &GameAppState) {
     );
 }
 
-fn build_victory_ui(root: &mut ChildBuilder, app: &GameAppState) {
-    if let Some(vs) = &app.victory_state {
-        let s = &vs.stats;
-        let heading = match s.outcome {
-            MatchOutcome::Victory => "VICTORY!",
-            MatchOutcome::Defeat => "DEFEAT",
-            MatchOutcome::Draw => "DRAW",
-        };
-        let color = match s.outcome {
-            MatchOutcome::Victory => Color::srgb(0.98, 0.86, 0.36),
-            MatchOutcome::Defeat => Color::srgb(0.92, 0.38, 0.38),
-            MatchOutcome::Draw => Color::srgb(0.78, 0.82, 0.90),
-        };
-        root.spawn(Node {
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Center,
-            row_gap: Val::Px(6.0),
-            ..default()
-        })
-        .with_children(|col| {
-            col.spawn((
-                Text::new(heading),
-                TextFont {
-                    font_size: 40.0,
-                    ..default()
-                },
-                TextColor(color),
-            ));
-            let mvp = s
-                .mvp_card
-                .as_ref()
-                .map(|m| format!("{} ({} dmg)", m.name, m.damage_dealt))
-                .unwrap_or_else(|| "None".into());
-            let lines = [
-                format!(
-                    "Duration: {}s  |  Turns: {}",
-                    s.duration_secs, s.turns_played
-                ),
-                format!(
-                    "Damage Dealt: {}  |  Damage Taken: {}  |  Largest Hit: {}",
-                    s.damage_dealt, s.damage_taken, s.largest_hit
-                ),
-                format!(
-                    "Played: {} Lands, {} Soldiers, {} Spells",
-                    s.cards_played_by_type
-                        .get(&CardType::Land)
-                        .copied()
-                        .unwrap_or(0),
-                    s.cards_played_by_type
-                        .get(&CardType::Soldier)
-                        .copied()
-                        .unwrap_or(0),
-                    s.spells_cast
-                ),
-                format!(
-                    "Soldiers Lost: {}  |  Enemy Destroyed: {}  |  Crystal Stored/Spent: {}/{}",
-                    s.soldiers_lost, s.soldiers_destroyed, s.crystals_stored, s.crystals_spent
-                ),
-                format!("MVP Card: {}", mvp),
-                app.save_error
-                    .clone()
-                    .unwrap_or_else(|| app.reward_summary.clone()),
-                format!(
-                    "XP +{}  |  Level {} -> {} ({}/{} XP)  |  Booster Timer: {:02}:{:02}/30:00",
-                    s.xp_earned,
-                    s.level_before,
-                    s.level_after,
-                    s.xp_in_level,
-                    s.xp_for_next_level,
-                    s.booster_timer_secs / 60,
-                    s.booster_timer_secs % 60
-                ),
-            ];
-            for line in lines {
-                col.spawn((
-                    Text::new(line),
-                    TextFont {
-                        font_size: 15.0,
-                        ..default()
-                    },
-                    TextColor(Color::WHITE),
-                ));
-            }
-            col.spawn(Node {
-                flex_direction: FlexDirection::Row,
-                margin: UiRect::top(Val::Px(10.0)),
-                ..default()
-            })
-            .with_children(|row| {
-                spawn_btn(
-                    row,
-                    if matches!(vs.mode, MatchMode::LanHost | MatchMode::LanGuest) {
-                        "Return to LAN lobby"
-                    } else {
-                        "Rematch"
-                    },
-                    UiAction::VictoryButton(VictoryButton::Rematch),
-                    Color::srgb(0.20, 0.46, 0.28),
-                    vs.selected_button() == VictoryButton::Rematch,
-                );
-                spawn_btn(
-                    row,
-                    "Campaign",
-                    UiAction::VictoryButton(VictoryButton::ContinueCampaign),
-                    Color::srgb(0.24, 0.38, 0.56),
-                    vs.selected_button() == VictoryButton::ContinueCampaign,
-                );
-                spawn_btn(
-                    row,
-                    "Main Menu",
-                    UiAction::VictoryButton(VictoryButton::BackToMenu),
-                    Color::srgb(0.32, 0.32, 0.38),
-                    vs.selected_button() == VictoryButton::BackToMenu,
-                );
-            });
-        });
-    }
-}
-
-fn build_match_ui(
-    root: &mut ChildBuilder,
-    app: &mut GameAppState,
-    asset_server: &AssetServer,
-    images: &Assets<Image>,
-) {
-    // Support both local/Host authoritative GameState and Guest PlayerView
-    let (my_life, opp_life, phase_str, my_hand, my_perms, opp_perms) =
-        if app.match_mode == MatchMode::LanGuest {
-            if let Some(v) = &app.lan.guest_view {
-                let my_p: Vec<String> = v
-                    .permanents
-                    .iter()
-                    .filter(|p| p.controller == PlayerId::P1)
-                    .map(|p| p.card_id.clone())
-                    .collect();
-                let opp_p: Vec<String> = v
-                    .permanents
-                    .iter()
-                    .filter(|p| p.controller == PlayerId::P0)
-                    .map(|p| p.card_id.clone())
-                    .collect();
-                (
-                    v.my_life,
-                    v.opp_life,
-                    format!(
-                        "R{} {:?} (Priority: {:?})",
-                        v.round, v.phase, v.priority_player
-                    ),
-                    v.my_hand.clone(),
-                    my_p,
-                    opp_p,
-                )
-            } else {
-                root.spawn((
-                    Text::new("Waiting for LAN Host state sync..."),
-                    TextFont {
-                        font_size: 20.0,
-                        ..default()
-                    },
-                    TextColor(Color::WHITE),
-                ));
-                spawn_btn(
-                    root,
-                    "Back to Menu",
-                    UiAction::BackToMenu,
-                    Color::srgb(0.30, 0.30, 0.36),
-                    false,
-                );
-                return;
-            }
-        } else if let Some(st) = &app.match_state {
-            let my_p: Vec<String> = st
-                .permanents
-                .iter()
-                .filter(|p| p.controller == PlayerId::P0)
-                .map(|p| p.card_id.clone())
-                .collect();
-            let opp_p: Vec<String> = st
-                .permanents
-                .iter()
-                .filter(|p| p.controller == PlayerId::P1)
-                .map(|p| p.card_id.clone())
-                .collect();
-            (
-                st.player(PlayerId::P0).life,
-                st.player(PlayerId::P1).life,
-                format!("R{} {:?} ({:?})", st.round, st.phase, st.time_of_day),
-                st.player(PlayerId::P0).hand.clone(),
-                my_p,
-                opp_p,
-            )
-        } else {
-            return;
-        };
-
-    {
-        let status = if app.profile.play_timer.needs_idle_prompt() {
-            "Still playing? Make a move to keep earning booster time."
-        } else if app.profile.play_timer.idle_secs >= 120 {
-            "Booster timer paused. Make a move to resume."
-        } else {
-            &app.status_banner
-        };
-        root.spawn((
-            Text::new(status),
-            TextFont {
-                font_size: 14.0,
-                ..default()
-            },
-            TextColor(Color::WHITE),
-        ));
-    }
-
-    // Preload card art handles for hand + battlefield
-    let mut art_map: HashMap<String, Handle<Image>> = HashMap::new();
-    for id in my_hand
-        .iter()
-        .chain(my_perms.iter())
-        .chain(opp_perms.iter())
-    {
-        if let Some(h) = try_load_card_art(app, asset_server, images, id) {
-            art_map.insert(id.clone(), h);
-        }
-    }
-
-    // Top HUD
-    root.spawn(Node {
-        flex_direction: FlexDirection::Row,
-        justify_content: JustifyContent::SpaceBetween,
-        align_items: AlignItems::Center,
-        ..default()
-    })
-    .with_children(|top| {
-        top.spawn((
-            Text::new(format!(
-                "Opponent Life: {}  |  {}  |  Your Life: {}",
-                opp_life, phase_str, my_life
-            )),
-            TextFont {
-                font_size: 17.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.96, 0.88, 0.56)),
-        ));
-        spawn_btn(
-            top,
-            if app.auto_pass {
-                "Auto-Pass: ON"
-            } else {
-                "Auto-Pass: OFF"
-            },
-            UiAction::ToggleAutoPass,
-            if app.auto_pass {
-                Color::srgb(0.20, 0.48, 0.30)
-            } else {
-                Color::srgb(0.28, 0.30, 0.38)
-            },
-            false,
-        );
-        spawn_btn(
-            top,
-            "All Legal Moves",
-            UiAction::AllLegalMoves,
-            Color::srgb(0.30, 0.36, 0.52),
-            false,
-        );
-        spawn_btn(
-            top,
-            "Concede",
-            UiAction::Concede,
-            Color::srgb(0.48, 0.20, 0.22),
-            false,
-        );
-    });
-
-    // Clear Arena-style phase indicator strip
-    let (phase_now, active_now, prio_now, stack_len) = if app.match_mode == MatchMode::LanGuest {
-        app.lan
-            .guest_view
-            .as_ref()
-            .map(|v| (v.phase, v.active_player, v.priority_player, v.stack.len()))
-            .unwrap_or((
-                fcg_core::state::Phase::FirstBuild,
-                PlayerId::P0,
-                PlayerId::P0,
-                0,
-            ))
-    } else {
-        app.match_state
-            .as_ref()
-            .map(|st| {
-                (
-                    st.phase,
-                    st.active_player,
-                    st.priority_player,
-                    st.stack.len(),
-                )
-            })
-            .unwrap_or((
-                fcg_core::state::Phase::FirstBuild,
-                PlayerId::P0,
-                PlayerId::P0,
-                0,
-            ))
-    };
-    let me = app.local_actor();
-    let phase_name = match phase_now {
-        fcg_core::state::Phase::FirstBuild => "FIRST BUILD",
-        fcg_core::state::Phase::BattleDeclareAttackers => "BATTLE: ATTACKERS",
-        fcg_core::state::Phase::BattleDeclareBlockers => "BATTLE: BLOCKERS",
-        fcg_core::state::Phase::SecondBuild => "SECOND BUILD",
-        fcg_core::state::Phase::CloseDiscard => "CLOSE / DISCARD",
-        fcg_core::state::Phase::GameOver => "GAME OVER",
-    };
-    let phases = [
-        ("Build", fcg_core::state::Phase::FirstBuild),
-        ("Attack", fcg_core::state::Phase::BattleDeclareAttackers),
-        ("Block", fcg_core::state::Phase::BattleDeclareBlockers),
-        ("Build 2", fcg_core::state::Phase::SecondBuild),
-        ("Close", fcg_core::state::Phase::CloseDiscard),
-    ];
-    root.spawn(Node {
-        flex_direction: FlexDirection::Row,
-        flex_wrap: FlexWrap::Wrap,
-        align_items: AlignItems::Center,
-        column_gap: Val::Px(4.0),
-        ..default()
-    })
-    .with_children(|strip| {
-        for (name, ph) in phases {
-            let current = ph == phase_now;
-            strip
-                .spawn((
-                    Node {
-                        padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
-                        border: UiRect::all(Val::Px(if current { 2.0 } else { 1.0 })),
-                        ..default()
-                    },
-                    BackgroundColor(if current {
-                        Color::srgb(0.62, 0.48, 0.14)
-                    } else {
-                        Color::srgb(0.16, 0.17, 0.22)
-                    }),
-                    BorderColor(if current {
-                        Color::srgb(1.0, 0.88, 0.45)
-                    } else {
-                        Color::srgb(0.35, 0.37, 0.44)
-                    }),
-                ))
-                .with_children(|c| {
-                    c.spawn((
-                        Text::new(name),
-                        TextFont {
-                            font_size: 13.0,
-                            ..default()
-                        },
-                        TextColor(if current {
-                            Color::WHITE
-                        } else {
-                            Color::srgb(0.62, 0.65, 0.72)
-                        }),
-                    ));
-                });
-        }
-        strip.spawn((
-            Text::new(format!(
-                "  {}  |  Turn: {}  |  Priority: {}{}",
-                phase_name,
-                if active_now == me {
-                    "Yours"
-                } else {
-                    "Opponent's"
-                },
-                if prio_now == me { "YOU" } else { "Opponent" },
-                if stack_len > 0 {
-                    format!("  |  Stack: {}", stack_len)
-                } else {
-                    String::new()
-                }
-            )),
-            TextFont {
-                font_size: 13.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.92, 0.94, 1.0)),
-        ));
-    });
-
-    // Battlefield rows
-    root.spawn(Node {
-        flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(6.0),
-        ..default()
-    })
-    .with_children(|bf| {
-        bf.spawn((
-            Text::new(format!("Opponent Battlefield ({})", opp_perms.len())),
-            TextFont {
-                font_size: 13.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.90, 0.65, 0.65)),
-        ));
-        bf.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            ..default()
-        })
-        .with_children(|row| {
-            spawn_battlefield(
-                row,
-                app,
-                if me == PlayerId::P0 {
-                    PlayerId::P1
-                } else {
-                    PlayerId::P0
-                },
-                &art_map,
-            );
-        });
-
-        bf.spawn((
-            Text::new(format!("Your Battlefield ({})", my_perms.len())),
-            TextFont {
-                font_size: 13.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.65, 0.92, 0.72)),
-        ));
-        bf.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            ..default()
-        })
-        .with_children(|row| {
-            spawn_battlefield(row, app, me, &art_map);
-        });
-    });
-
-    // Hand + Controls
-    root.spawn(Node {
-        flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(6.0),
-        ..default()
-    })
-    .with_children(|bottom| {
-        bottom
-            .spawn(Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                ..default()
-            })
-            .with_children(|hand| {
-                for (idx, id) in my_hand.iter().enumerate() {
-                    if let Some(c) = app.db.get(id) {
-                        let supply = app.profile.format_supply_badge(c);
-                        hand.spawn((
-                            Button,
-                            UiAction::PlayHandCard(idx),
-                            Node {
-                                width: Val::Px(130.0),
-                                padding: UiRect::all(Val::Px(5.0)),
-                                margin: UiRect::all(Val::Px(2.0)),
-                                border: UiRect::all(Val::Px(1.5)),
-                                flex_direction: FlexDirection::Column,
-                                ..default()
-                            },
-                            BackgroundColor(faction_color(c.factions.first().copied())),
-                            BorderColor(Color::srgb(0.80, 0.84, 0.90)),
-                        ))
-                        .with_children(|card_btn| {
-                            if let Some(h) = art_map.get(id) {
-                                card_btn.spawn((
-                                    ImageNode::new(h.clone()),
-                                    Node {
-                                        width: Val::Px(64.0),
-                                        height: Val::Px(90.0),
-                                        ..default()
-                                    },
-                                ));
-                            }
-                            card_btn.spawn((
-                                Text::new(format!("({}) {}", c.cost.total(0), c.name)),
-                                TextFont {
-                                    font_size: 12.0,
-                                    ..default()
-                                },
-                                TextColor(Color::WHITE),
-                            ));
-                            card_btn.spawn((
-                                Text::new(supply),
-                                TextFont {
-                                    font_size: 9.5,
-                                    ..default()
-                                },
-                                TextColor(Color::srgb(0.95, 0.90, 0.65)),
-                            ));
-                        });
-                    }
-                }
-            });
-
-        bottom
-            .spawn(Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                ..default()
-            })
-            .with_children(|bar| {
-                spawn_btn(
-                    bar,
-                    "Pass Priority (Space)",
-                    UiAction::PassPriority,
-                    Color::srgb(0.22, 0.42, 0.56),
-                    false,
-                );
-                spawn_btn(
-                    bar,
-                    "Attack All",
-                    UiAction::AttackAll,
-                    Color::srgb(0.56, 0.24, 0.20),
-                    false,
-                );
-                spawn_btn(
-                    bar,
-                    "No Blocks",
-                    UiAction::NoBlocks,
-                    Color::srgb(0.34, 0.36, 0.44),
-                    false,
-                );
-                spawn_btn(
-                    bar,
-                    "Main Menu",
-                    UiAction::BackToMenu,
-                    Color::srgb(0.26, 0.28, 0.34),
-                    false,
-                );
-            });
-    });
-}
-
 fn overlay_bundle(alpha: f32) -> impl Bundle {
     (
         UiRoot,
@@ -3406,21 +2451,26 @@ fn overlay_bundle(alpha: f32) -> impl Bundle {
     )
 }
 
-fn zoom_preview_bundle(art_width: f32) -> impl Bundle {
+fn zoom_preview_bundle(art_width: f32, wide: bool) -> impl Bundle {
     (
         UiRoot,
         Node {
             position_type: PositionType::Absolute,
             right: Val::Px(16.0),
             top: Val::Px(16.0),
-            width: Val::Px(art_width + 20.),
+            width: Val::Px(art_width + if wide { 246. } else { 20. }),
             padding: UiRect::all(Val::Px(8.0)),
-            flex_direction: FlexDirection::Column,
+            flex_direction: if wide {
+                FlexDirection::Row
+            } else {
+                FlexDirection::Column
+            },
+            column_gap: Val::Px(10.),
             row_gap: Val::Px(4.0),
             border: UiRect::all(Val::Px(2.0)),
             ..default()
         },
-        BackgroundColor(Color::srgba(0.05, 0.06, 0.10, 0.94)),
+        BackgroundColor(Color::srgb(0.03, 0.08, 0.12)),
         BorderColor(Color::srgb(1.0, 0.85, 0.35)),
         ZIndex(60),
     )
@@ -3438,15 +2488,6 @@ fn build_zoom_preview(
     let Some(card) = app.db.get(card_id) else {
         return;
     };
-    if app.nav.inspecting {
-        spawn_btn(
-            z,
-            "Close (B / Esc)",
-            UiAction::CloseInspect,
-            Color::srgb(0.26, 0.28, 0.34),
-            false,
-        );
-    }
     if let Some(h) = art {
         z.spawn((
             ImageNode::new(h),
@@ -3457,54 +2498,72 @@ fn build_zoom_preview(
             },
         ));
     }
-    let supply = app.profile.format_supply_badge(card);
-    z.spawn((
-        Text::new(format!(
-            "#{} {} | {:?} (Cost {})",
-            card.id,
-            card.name,
-            card.card_type,
-            card.cost.total(0)
-        )),
-        TextFont {
-            font_size: 14.0,
-            ..default()
-        },
-        TextColor(Color::srgb(0.98, 0.90, 0.60)),
-    ));
-    if let (Some(a), Some(h)) = (card.attack, card.health) {
+    z.spawn(Node {
+        flex_direction: FlexDirection::Column,
+        flex_grow: 1.,
+        row_gap: Val::Px(4.),
+        ..default()
+    })
+    .with_children(|z| {
+        if app.nav.inspecting {
+            spawn_btn(
+                z,
+                "Close (B / Esc)",
+                UiAction::CloseInspect,
+                Color::srgb(0.26, 0.28, 0.34),
+                false,
+            );
+        }
+        let supply = app.profile.format_supply_badge(card);
         z.spawn((
-            Text::new(format!("{}/{}", a, h)),
+            Text::new(format!(
+                "#{} {} | {:?} (Cost {})",
+                card.id,
+                card.name,
+                card.card_type,
+                card.cost.total(0)
+            )),
             TextFont {
                 font_size: 14.0,
                 ..default()
             },
+            TextColor(Color::srgb(0.98, 0.90, 0.60)),
+        ));
+        if let (Some(a), Some(h)) = (card.attack, card.health) {
+            z.spawn((
+                Text::new(format!("{}/{}", a, h)),
+                TextFont {
+                    font_size: 14.0,
+                    ..default()
+                },
+                TextColor(Color::WHITE),
+            ));
+        }
+        z.spawn((
+            Text::new(card.rules_text.clone()),
+            TextFont {
+                font_size: 12.0,
+                ..default()
+            },
             TextColor(Color::WHITE),
         ));
-    }
-    z.spawn((
-        Text::new(card.rules_text.clone()),
-        TextFont {
-            font_size: 12.0,
-            ..default()
-        },
-        TextColor(Color::WHITE),
-    ));
-    z.spawn((
-        Text::new(supply),
-        TextFont {
-            font_size: 11.0,
-            ..default()
-        },
-        TextColor(Color::srgb(0.95, 0.90, 0.65)),
-    ));
+        z.spawn((
+            Text::new(supply),
+            TextFont {
+                font_size: 11.0,
+                ..default()
+            },
+            TextColor(Color::srgb(0.95, 0.90, 0.65)),
+        ));
+    });
 }
 
 fn build_target_picker(o: &mut ChildBuilder, app: &GameAppState) {
     let Some(picker) = &app.picker else { return };
     o.spawn((
         Node {
-            width: Val::Percent(80.0),
+            width: Val::Percent(90.0),
+            max_width: Val::Px(880.0),
             max_height: Val::Percent(88.0),
             overflow: Overflow::scroll_y(),
             padding: UiRect::all(Val::Px(16.0)),
@@ -3576,7 +2635,8 @@ fn build_tutorial_overlay(o: &mut ChildBuilder, app: &GameAppState) {
     let step = &TUTORIAL_STEPS[idx];
     o.spawn((
         Node {
-            width: Val::Percent(78.0),
+            width: Val::Percent(90.0),
+            max_width: Val::Px(560.0),
             max_height: Val::Percent(94.0),
             overflow: Overflow::scroll_y(),
             padding: UiRect::all(Val::Px(18.0)),
@@ -3674,81 +2734,6 @@ fn build_tutorial_overlay(o: &mut ChildBuilder, app: &GameAppState) {
                 );
             });
     });
-}
-
-fn spawn_battlefield(
-    row: &mut ChildBuilder,
-    app: &GameAppState,
-    controller: PlayerId,
-    art_map: &HashMap<String, Handle<Image>>,
-) {
-    let permanents: &[fcg_core::state::Permanent] = if app.match_mode == MatchMode::LanGuest {
-        app.lan
-            .guest_view
-            .as_ref()
-            .map(|v| v.permanents.as_slice())
-            .unwrap_or(&[])
-    } else {
-        app.match_state
-            .as_ref()
-            .map(|st| st.permanents.as_slice())
-            .unwrap_or(&[])
-    };
-    for (pid, id) in crate::polish::battlefield_entries(permanents, controller) {
-        let Some(perm) = permanents.iter().find(|p| p.id == pid) else {
-            continue;
-        };
-        let targeted = is_targeted(app, pid);
-        let mut label = format!("{}\n[#{}]", perm.name, pid);
-        if perm.card_type == CardType::Soldier {
-            label = format!(
-                "{}\n{}/{} [#{pid}]",
-                perm.name,
-                perm.base_attack + perm.temp_attack,
-                perm.base_health + perm.temp_health - perm.damage
-            );
-        }
-        if perm.tapped {
-            label.push_str(" (tapped)");
-        }
-        row.spawn((
-            Button,
-            UiAction::PermanentClicked(pid),
-            Node {
-                padding: UiRect::all(Val::Px(5.0)),
-                margin: UiRect::all(Val::Px(2.0)),
-                border: UiRect::all(Val::Px(if targeted { 3.0 } else { 1.0 })),
-                flex_direction: FlexDirection::Column,
-                ..default()
-            },
-            BackgroundColor(faction_color(perm.factions.first().copied())),
-            BorderColor(if targeted {
-                Color::srgb(1.0, 0.35, 0.30)
-            } else {
-                Color::srgb(0.5, 0.52, 0.6)
-            }),
-        ))
-        .with_children(|card_box| {
-            if let Some(h) = art_map.get(&id) {
-                card_box.spawn((
-                    ImageNode::new(h.clone()),
-                    Node {
-                        width: Val::Px(54.0),
-                        height: Val::Px(76.0),
-                        ..default()
-                    },
-                ));
-            }
-            card_box.spawn((
-                Text::new(label),
-                TextFont {
-                    font_size: 11.0,
-                    ..default()
-                },
-                TextColor(Color::WHITE),
-            ));
-        });
-    }
 }
 
 fn is_targeted(app: &GameAppState, pid: u64) -> bool {

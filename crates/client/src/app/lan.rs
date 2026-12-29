@@ -55,8 +55,7 @@ impl GameAppState {
             self.match_started_at = Some(Instant::now());
             self.active_play_accum = 0.0;
             self.profile.play_timer.current_match_secs = 0;
-            self.travels.clear();
-            self.particles.clear();
+            self.cinema.clear();
             self.profile.play_timer.record_action();
             self.victory_state = None;
             self.picker = None;
@@ -147,6 +146,7 @@ impl GameAppState {
         } else if self.lan.guest_view.is_none() {
             self.status_banner = "LAN duel. You are player 2.".into();
         }
+        cinematics::guest_update(self, &view);
         self.lan.guest_view = Some(view);
     }
 

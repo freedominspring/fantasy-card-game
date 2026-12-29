@@ -46,6 +46,8 @@ pub struct PlayerProfile {
     #[serde(default)]
     pub tutorial_seen: bool,
     #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default)]
     pub audio_settings: AudioSettings,
     #[serde(default)]
     pub quests: QuestLog,
@@ -86,6 +88,7 @@ impl PlayerProfile {
             save_path: None,
             save_warning: None,
             tutorial_seen: false,
+            reduced_motion: false,
         }
     }
 

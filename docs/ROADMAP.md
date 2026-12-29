@@ -60,6 +60,8 @@ The Android package, campaign, collection, boosters, LAN lobby, duels and tradin
 
 ## 0.8.0 review build
 
+- The match table, spell and combat effects, booster packs and result screens animate across portrait and landscape layouts. Effects follow the local game state or the LAN guest’s public view.
+
 - The complete base set has 1,000 package-ready faces. The first 512 retain the 0.7.0 release bytes. Review [art audit notes](../art/AUDIT.md).
 - Campaign matches use chapter decks. Direct and booster rewards, daily quests, the weekly track and saved deck lists work offline.
 - LAN protocol 3 separates connections, invitations and trades. To settle an interrupted trade, reconnect the same guest profile to the same host.

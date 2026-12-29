@@ -36,7 +36,9 @@ cargo build --locked -p fcg-client --features gui --release --target x86_64-pc-w
     --target-dir "$WIN_TARGET" --bin fantasy-card-game
 cp "$WIN_TARGET/x86_64-pc-windows-gnu/release/fantasy-card-game.exe" "$WIN_STAGE/"
 x86_64-w64-mingw32-strip "$WIN_STAGE/fantasy-card-game.exe"
-cp LICENSE "$WIN_STAGE/"
+cp LICENSE crates/client/ui/OFL-*.txt "$WIN_STAGE/"
+mkdir -p "$APK_STAGE/licenses"
+cp LICENSE crates/client/ui/OFL-*.txt "$APK_STAGE/licenses/"
 cp data/credits.json data/sfx.json "$WIN_STAGE/data/"
 cat > "$WIN_STAGE/README.txt" <<EOF
 Fantasy Card Game v$VERSION — Windows x64 Portable
@@ -64,7 +66,7 @@ node art/launcher.mjs "$APK_STAGE/res/drawable-xhdpi"
     -I "$ANDROID_HOME/platforms/android-34/android.jar" \
     --manifest android/AndroidManifest.xml -A "$WIN_STAGE/assets" \
     --min-sdk-version 26 --target-sdk-version 34 "$APK_STAGE/resources.zip"
-(cd "$APK_STAGE" && zip -q -0 -r unaligned.apk lib/)
+(cd "$APK_STAGE" && zip -q -0 -r unaligned.apk lib/ licenses/)
 "$BUILD_TOOLS/zipalign" -f -p 4 "$APK_STAGE/unaligned.apk" "$APK_STAGE/aligned.apk"
 
 # For local pre-releases only. Never include the debug key in an upload.
