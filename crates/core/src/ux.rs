@@ -34,13 +34,41 @@ pub enum GameEvent {
         to: Zone,
         permanent_id: Option<PermanentId>,
     },
+    CardDrawn {
+        player: PlayerId,
+        card_id: String,
+    },
+    LandPlayed {
+        player: PlayerId,
+        card_id: String,
+        permanent_id: PermanentId,
+    },
     PermanentTapped {
         permanent_id: PermanentId,
         tapped: bool,
     },
+    PermanentEnteredPlay {
+        player: PlayerId,
+        card_id: String,
+        permanent_id: PermanentId,
+    },
+    PermanentDestroyed {
+        owner: PlayerId,
+        card_id: String,
+        permanent_id: PermanentId,
+        was_soldier: bool,
+    },
     DamageDealt {
         target_permanent: Option<PermanentId>,
         target_player: Option<PlayerId>,
+        amount: u32,
+        is_combat: bool,
+    },
+    DamageAttributed {
+        source_player: PlayerId,
+        source_card_id: String,
+        target_player: Option<PlayerId>,
+        target_permanent: Option<PermanentId>,
         amount: u32,
         is_combat: bool,
     },
@@ -61,9 +89,51 @@ pub enum GameEvent {
         controller: PlayerId,
         card_id: String,
     },
+    SpellCountered {
+        controller: PlayerId,
+        card_id: String,
+    },
+    GearEquipped {
+        gear_id: PermanentId,
+        target_soldier: PermanentId,
+    },
+    CrystalStored {
+        player: PlayerId,
+        amount: u32,
+        new_total: u32,
+    },
+    CrystalSpent {
+        player: PlayerId,
+        amount: u32,
+        new_total: u32,
+    },
+    SpellAmplified {
+        player: PlayerId,
+        card_id: String,
+    },
+    TokenCreated {
+        player: PlayerId,
+        token_name: String,
+        permanent_id: PermanentId,
+    },
+    CardDiscarded {
+        player: PlayerId,
+        card_id: String,
+    },
+    DeckShuffled {
+        player: PlayerId,
+    },
+    TurnStarted {
+        turn_number: u32,
+        round: u32,
+        active_player: PlayerId,
+    },
     PhaseChanged {
         phase: Phase,
         active_player: PlayerId,
+    },
+    PriorityPassed {
+        player: PlayerId,
     },
     TimeOfDayChanged {
         time_of_day: TimeOfDay,
@@ -72,6 +142,156 @@ pub enum GameEvent {
         attackers: Vec<PermanentId>,
         blockers: Vec<(PermanentId, PermanentId)>,
     },
+    BoosterOpened {
+        card_count: usize,
+        highest_rarity: String,
+    },
+    LevelUp {
+        new_level: u32,
+    },
+    TradeCompleted {
+        trade_id: String,
+        cards_exchanged: usize,
+    },
+    MatchEnded {
+        winner: Option<PlayerId>,
+    },
+}
+
+impl GameEvent {
+    /// Returns one representative sample of EVERY `GameEvent` variant so client
+    /// animation & SFX coverage tests fail if any variant is unmapped.
+    pub fn all_sample_variants() -> Vec<GameEvent> {
+        vec![
+            GameEvent::CardMoved {
+                player: PlayerId::P0,
+                card_id: "0001".into(),
+                from: Zone::Hand,
+                to: Zone::Battlefield,
+                permanent_id: Some(1),
+            },
+            GameEvent::CardDrawn {
+                player: PlayerId::P0,
+                card_id: "0001".into(),
+            },
+            GameEvent::LandPlayed {
+                player: PlayerId::P0,
+                card_id: "0005".into(),
+                permanent_id: 1,
+            },
+            GameEvent::PermanentTapped {
+                permanent_id: 1,
+                tapped: true,
+            },
+            GameEvent::PermanentEnteredPlay {
+                player: PlayerId::P0,
+                card_id: "0001".into(),
+                permanent_id: 2,
+            },
+            GameEvent::PermanentDestroyed {
+                owner: PlayerId::P1,
+                card_id: "0002".into(),
+                permanent_id: 3,
+                was_soldier: true,
+            },
+            GameEvent::DamageDealt {
+                target_permanent: None,
+                target_player: Some(PlayerId::P1),
+                amount: 3,
+                is_combat: true,
+            },
+            GameEvent::DamageAttributed {
+                source_player: PlayerId::P0,
+                source_card_id: "0001".into(),
+                target_player: Some(PlayerId::P1),
+                target_permanent: None,
+                amount: 3,
+                is_combat: true,
+            },
+            GameEvent::LifeChanged {
+                player: PlayerId::P1,
+                delta: -3,
+                new_life: 17,
+            },
+            GameEvent::TriggerFired {
+                source_id: 2,
+                description: "ETB trigger".into(),
+            },
+            GameEvent::StackPushed {
+                controller: PlayerId::P0,
+                card_id: "0004".into(),
+            },
+            GameEvent::StackResolved {
+                controller: PlayerId::P0,
+                card_id: "0004".into(),
+            },
+            GameEvent::SpellCountered {
+                controller: PlayerId::P1,
+                card_id: "0004".into(),
+            },
+            GameEvent::GearEquipped {
+                gear_id: 4,
+                target_soldier: 2,
+            },
+            GameEvent::CrystalStored {
+                player: PlayerId::P0,
+                amount: 1,
+                new_total: 1,
+            },
+            GameEvent::CrystalSpent {
+                player: PlayerId::P0,
+                amount: 1,
+                new_total: 0,
+            },
+            GameEvent::SpellAmplified {
+                player: PlayerId::P0,
+                card_id: "0352".into(),
+            },
+            GameEvent::TokenCreated {
+                player: PlayerId::P0,
+                token_name: "Faerie".into(),
+                permanent_id: 5,
+            },
+            GameEvent::CardDiscarded {
+                player: PlayerId::P0,
+                card_id: "0001".into(),
+            },
+            GameEvent::DeckShuffled {
+                player: PlayerId::P0,
+            },
+            GameEvent::TurnStarted {
+                turn_number: 1,
+                round: 1,
+                active_player: PlayerId::P0,
+            },
+            GameEvent::PhaseChanged {
+                phase: Phase::BattleDeclareAttackers,
+                active_player: PlayerId::P0,
+            },
+            GameEvent::PriorityPassed {
+                player: PlayerId::P0,
+            },
+            GameEvent::TimeOfDayChanged {
+                time_of_day: TimeOfDay::Night,
+            },
+            GameEvent::CombatDeclared {
+                attackers: vec![2],
+                blockers: vec![],
+            },
+            GameEvent::BoosterOpened {
+                card_count: 14,
+                highest_rarity: "Crown".into(),
+            },
+            GameEvent::LevelUp { new_level: 2 },
+            GameEvent::TradeCompleted {
+                trade_id: "t-1".into(),
+                cards_exchanged: 2,
+            },
+            GameEvent::MatchEnded {
+                winner: Some(PlayerId::P0),
+            },
+        ]
+    }
 }
 
 /// Snapshot of a manual `TapForEssence` action so the player can undo it

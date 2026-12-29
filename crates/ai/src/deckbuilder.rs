@@ -263,12 +263,7 @@ pub fn build_constructed_deck(db: &CardDatabase, factions: &[Faction]) -> Vec<St
     let other_spells = sorted_pool(&|c| c.card_type == CardType::Spell && c.cost.total(1) <= 5);
     let relics = sorted_pool(&|c| c.card_type == CardType::Relic && c.cost.total(1) <= 5);
 
-    fn push_best<'a>(
-        pool: &[&'a CardDef],
-        target: usize,
-        max_per_card: usize,
-        out: &mut Vec<String>,
-    ) {
+    fn push_best(pool: &[&CardDef], target: usize, max_per_card: usize, out: &mut Vec<String>) {
         let mut added = 0usize;
         for &c in pool {
             if added >= target {

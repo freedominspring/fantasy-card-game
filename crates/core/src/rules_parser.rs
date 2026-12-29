@@ -1700,16 +1700,14 @@ fn parse_single_effect(s: &str) -> Option<Vec<Effect>> {
                         .and_then(|x| x.parse::<u32>().ok())
                 {
                     TargetSpec::ShadowSoldierMaxAttack(n)
-                } else if let Some(n) = strip_prefix_suffix(
-                    rest,
-                    "target soldier without Skyborne that has Health ",
-                    " or less",
-                )
-                .and_then(|x| x.parse::<u32>().ok())
-                {
-                    TargetSpec::SoldierWithoutSkyborneMaxHealth(n)
                 } else {
-                    return None;
+                    let n = strip_prefix_suffix(
+                        rest,
+                        "target soldier without Skyborne that has Health ",
+                        " or less",
+                    )
+                    .and_then(|x| x.parse::<u32>().ok())?;
+                    TargetSpec::SoldierWithoutSkyborneMaxHealth(n)
                 }
             }
         };
