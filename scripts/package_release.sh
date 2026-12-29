@@ -56,8 +56,12 @@ export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android34-clang"
 export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android34-clang++"
 export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
 export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
-cargo build --locked -p fcg-client --features gui --release --target aarch64-linux-android \
-    --target-dir "$ANDROID_TARGET" --lib
+# Oboe uses C++. Link the NDK runtime into our only shared object and fail
+# at build time if any native symbol would be missing on the device.
+cargo rustc --locked -p fcg-client --features gui --release --target aarch64-linux-android \
+    --target-dir "$ANDROID_TARGET" --lib -- \
+    -C link-arg=-lc++_static -C link-arg=-lc++abi -C link-arg=-lunwind \
+    -C link-arg=-Wl,--no-undefined,-z,max-page-size=16384
 cp "$ANDROID_TARGET/aarch64-linux-android/release/libfcg_client.so" "$APK_STAGE/lib/arm64-v8a/"
 "$NDK_BIN/llvm-strip" --strip-unneeded "$APK_STAGE/lib/arm64-v8a/libfcg_client.so"
 node art/launcher.mjs "$APK_STAGE/res/drawable-xhdpi"
@@ -66,7 +70,9 @@ node art/launcher.mjs "$APK_STAGE/res/drawable-xhdpi"
     -I "$ANDROID_HOME/platforms/android-34/android.jar" \
     --manifest android/AndroidManifest.xml -A "$WIN_STAGE/assets" \
     --min-sdk-version 26 --target-sdk-version 34 "$APK_STAGE/resources.zip"
-(cd "$APK_STAGE" && zip -q -0 -r unaligned.apk lib/ licenses/)
+# With Build Tools 34, compress and extract native libraries at install
+# time so 16 KiB-page devices do not mmap a 4 KiB-aligned ZIP entry.
+(cd "$APK_STAGE" && zip -q -6 -r unaligned.apk lib/ licenses/)
 "$BUILD_TOOLS/zipalign" -f -p 4 "$APK_STAGE/unaligned.apk" "$APK_STAGE/aligned.apk"
 
 # For local pre-releases only. Never include the debug key in an upload.

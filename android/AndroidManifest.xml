@@ -22,6 +22,7 @@
         android:banner="@drawable/banner"
         android:label="Fantasy Card Game"
         android:allowBackup="true"
+        android:extractNativeLibs="true"
         android:hasCode="false">
 
         <meta-data
