@@ -154,13 +154,21 @@ jobs:
           * Windows x64 — extract the setup ZIP and run FantasyCardGame-Setup.exe, or extract the portable x64 ZIP and run fantasy-card-game.exe.
           * All 1,000 card faces are included. The separate cards ZIP is for source builds.
           EOF
-          # Keep interrupted uploads private. A retry can finish its own draft.
-          if state="$(gh release view "$tag" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish] | @tsv')"; then
-            if [[ "$state" == "false"$'\t'"$GITHUB_SHA" ]]; then exit 0; fi
-            [[ "$state" == "true"$'\t'"$GITHUB_SHA" ]]
+          # GitHub can give a draft a temporary untagged-* name. Find it by
+          # title and commit on a retry, then restore the tag when publishing.
+          title="Fantasy Card Game $tag"
+          drafts="$(gh api "repos/$GH_REPO/releases?per_page=100")"
+          existing="$(jq -r --arg tag "$tag" --arg title "$title" '
+            [.[] | select(.tag_name == $tag or (.draft and .name == $title))][0] // empty |
+            [.draft, .target_commitish, .tag_name] | @tsv' <<< "$drafts")"
+          if [[ -n "$existing" ]]; then
+            IFS=$'\t' read -r draft target current_tag <<< "$existing"
+            [[ "$target" == "$GITHUB_SHA" ]]
+            if [[ "$draft" == false ]]; then exit 0; fi
+            gh release upload "$current_tag" "${files[@]}" SHA256SUMS.txt --clobber
+            gh release edit "$current_tag" --tag "$tag" --target "$GITHUB_SHA" --draft=false --prerelease
           else
-            gh release create "$tag" --draft --prerelease --target "$GITHUB_SHA" \
-              --title "Fantasy Card Game $tag" --notes-file notes.md
+            # With file arguments gh stages all uploads in a draft, then publishes.
+            gh release create "$tag" --prerelease --target "$GITHUB_SHA" \
+              --title "$title" --notes-file notes.md "${files[@]}" SHA256SUMS.txt
           fi
-          gh release upload "$tag" "${files[@]}" SHA256SUMS.txt --clobber
-          gh release edit "$tag" --tag "$tag" --target "$GITHUB_SHA" --draft=false --prerelease

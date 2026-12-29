@@ -9,7 +9,7 @@ if [[ "${1:-$VERSION}" != "$VERSION" ]] || ! grep -Fq "android:versionName=\"$VE
     echo "Release, Cargo and Android versions must agree." >&2
     exit 1
 fi
-# Published 0.8.0 uses Android versionCode 9. Workflow run numbers increase
+# The fixed 0.8.0 APK uses Android versionCode 10. Workflow run numbers increase
 # across source version bumps, including multiple builds of the same version.
 version_args=()
 if [[ -n "${FCG_BUILD_NUMBER:-}" ]]; then
@@ -18,7 +18,7 @@ if [[ -n "${FCG_BUILD_NUMBER:-}" ]]; then
         exit 1
     fi
     VERSION="$VERSION-build.$FCG_BUILD_NUMBER"
-    version_args=(--replace-version --version-code "$((9 + FCG_BUILD_NUMBER))" --version-name "$VERSION")
+    version_args=(--replace-version --version-code "$((10 + FCG_BUILD_NUMBER))" --version-name "$VERSION")
 fi
 ART_SRC_DIR="${ART_SRC_DIR:-$REPO_DIR/art/cards}"
 OUT_DIR="${OUT_DIR:-$REPO_DIR/../fantasy-card-game-builds}"

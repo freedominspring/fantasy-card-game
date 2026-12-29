@@ -90,7 +90,7 @@ See [the packaging guide](../art/README.md) for prerequisites and instructions t
 
 1. Work on a topic branch and run `./scripts/ci-check.sh`. For a version bump, update the workspace version, lockfile, Android version name and changelog together.
 2. For a new art pack, publish the input ZIP first, then update the version pin in `scripts/install_card_art.sh` and the 1,000 hashes in `art/SHA256SUMS` together. Reusing the last published pack lets the workflow build a new version before its own release exists.
-3. Merge with `--no-ff`. Actions checks the game, builds both platforms, tests the installed game on Windows and signs the APK on a separate runner. Each pre-release uses `v<version>-build.<run number>` and Android version code `9 + run number`. Keep this workflow's run numbering continuous so Android upgrades remain possible.
+3. Merge with `--no-ff`. Actions checks the game, builds both platforms, tests the installed game on Windows and signs the APK on a separate runner. Each pre-release uses `v<version>-build.<run number>` and Android version code `10 + run number`. Keep this workflow's run numbering continuous so Android upgrades remain possible.
 4. The workflow uploads the APK, Windows setup ZIP, portable ZIP, card pack and checksums to a draft before publishing. Re-run a failed job to finish an interrupted upload. Existing public releases remain intact.
 
 The repository Actions secret `FCG_ANDROID_DEBUG_KEYSTORE_B64` holds the base64-encoded v0.8.0 test keystore. Keep a private backup. The release job checks the signing certificate and stops if the secret is missing or different. Never commit the keystore or publish it as a build artifact. Store distribution requires a separate production signing process.
