@@ -32,3 +32,10 @@ assets/cards/
 assets/sfx_cache/
 *.exe
 *.zip
+
+# Card production inputs and local tools
+/art/node_modules/
+/art/illustrations/
+/art/sheets/
+/art/cards/
+/art/finished/

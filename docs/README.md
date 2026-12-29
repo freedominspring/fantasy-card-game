@@ -10,6 +10,6 @@ Welcome to the **Fantasy Card Game** repository! If you are new to the project, 
 6. **[PARITY.md](PARITY.md)** — Windows & Android full feature parity checklist.
 7. **[ART_STYLE.md](ART_STYLE.md)** — Unified storybook fantasy art direction, frame spec, and mandatory AI-error audit checklist.
 8. **[DECISIONS.md](DECISIONS.md)** — Dated log of Tim's design, UX, platform, and Git etiquette decisions.
-9. **[ROADMAP.md](ROADMAP.md)** — Tagged milestones (`v0.1.0`, `v0.2.0`, `v0.3.0`) and upcoming `v0.4.0` graphical client / APK / Windows EXE plan.
+9. **[ROADMAP.md](ROADMAP.md)** — Release history, 0.8.0 review scope and remaining work before 1.0.
 10. **[GLOSSARY.md](GLOSSARY.md)** — Quick reference for game terms and engine concepts.
 11. **[../CONTRIBUTING.md](../CONTRIBUTING.md)** — Git workflow, Conventional Commits, Git LFS rules, and rollback commands.

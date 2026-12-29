@@ -40,13 +40,11 @@
 
 ---
 
-## Next Milestone
+## Recent milestones
 
-### `v0.6.0` — Android `.apk` Packaging (NDK/SDK CI), Deck Builder, Booster Opener & LAN Lobby UI
-- Wire `fcg-client` to **Bevy** + `gilrs` rendering the `GameEvent` animation stream, 750×1050 framed WebP card art, hover/long-press card inspector, and animated stack/combat lanes.
-- Build Deck Builder, Booster Pack Opener, Campaign Map, and LAN Duel/Trade Lobby screens with full Touch, Gamepad, and Mouse & Keyboard support.
-- Package signed **Windows x86_64 `.exe`** and **Android `.apk`** (with Leanback Android TV manifest & banner) via GitHub Actions.
-- Balance pass on outlier cards flagged by the 5-faction round-robin and randomized starter-deck self-play reports.
+### v0.6.0
+
+The Android package, campaign, collection, boosters, LAN lobby, duels and trading shipped as a pre-release.
 
 ### v0.7.1 (Completed — 2026-12-28)
 - [x] Host-provided legal targets for the LAN guest target picker
@@ -59,3 +57,18 @@
 - [x] Card-travel splines and particle effects
 - [x] Tutorial / hint overlay for new players
 - [x] Hover/zoom preview, Auto-Pass toggle, phase indicator
+
+## 0.8.0 review build
+
+- The complete base set has 1,000 package-ready faces. The first 512 retain the 0.7.0 release bytes. Review [art audit notes](../art/AUDIT.md).
+- Campaign matches use chapter decks. Direct and booster rewards, daily quests, the weekly track and saved deck lists work offline.
+- LAN protocol 3 separates connections, invitations and trades. To settle an interrupted trade, reconnect the same guest profile to the same host.
+- The release script checks the card pack and packages the Windows game and Android debug APK.
+
+## Before 1.0
+
+- Get publisher sign-off on the card set and illustration quality. Review cards with similar compositions.
+- Test first install, upgrade, rotation, low-memory behavior, controller pairing and TV layout on actual hardware.
+- Run Windows-to-Android duel and trading tests on real Wi-Fi. Live duel resumption, device authentication and encrypted transport remain open.
+- Recheck faction balance after the timing and combat updates. Resolve the opening-hand and mulligan differences between the design documents. Optional Crystal spending and guided tutorial battles also remain open.
+- Complete the beta, select production signing keys and verify the update path before publishing a stable release.

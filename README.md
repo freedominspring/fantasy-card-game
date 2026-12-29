@@ -14,6 +14,9 @@ git clone https://github.com/freedominspring/fantasy-card-game.git
 cd fantasy-card-game
 git lfs install --local
 
+# Optional matching card pack (requires gh and Python 3)
+./scripts/install_card_art.sh
+
 # Format check, strict Clippy, and full workspace test suite
 ./scripts/ci-check.sh
 
@@ -35,6 +38,14 @@ cargo run --release -p fcg-cli -- mcts-bench 20 80
 # Test randomized fresh-install starter deck spread
 cargo run --release -p fcg-cli -- starter-balance 10 8 20
 ```
+
+## Playing the desktop client
+
+Run `cargo run -p fcg-client --features gui --bin fantasy-card-game` from the repository root. Linux builds need the ALSA and udev development packages. Add `-- --smoke-test` to check game systems without opening a window. For all controller and UI tests run `cargo test -p fcg-client --features gui --lib`.
+
+Use **Collection & Deck** to save a copy before changing your deck. Lock cards you want to keep during auto-fill. **Quests** tracks local match objectives and holds rewards until you claim them. For a LAN game, both devices need matching versions. Connect on a trusted local network, then have the host invite a duel or open a trade.
+
+See [card installation and packaging](art/README.md) for the 1,000-face pack, asset verification, and test APK signing notes.
 
 ## Workspace Crates
 - **`fcg-core`** — Authoritative rules engine, 1,000-card 100%-coverage ability compiler, and MTG Arena-inspired UX API (`ux.rs`).
