@@ -10,6 +10,7 @@ use fcg_progression::collection::CardInstance;
 pub enum AppScreen {
     MainMenu,
     Campaign,
+    Quests,
     CollectionDeckBuilder,
     BoosterOpening,
     LanLobby,
@@ -112,10 +113,34 @@ pub struct CampaignScreenState {
     pub selected_battle: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeckPanel {
+    Collection,
+    Saved,
+    Build,
+    Rename(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeckPrompt {
+    Starter(usize),
+    Load(usize),
+    Delete(usize),
+    Fill,
+}
+
 #[derive(Debug, Clone)]
 pub struct CollectionScreenState {
     pub filter_faction: Option<Faction>,
     pub owned_only: bool,
+    pub deck_only: bool,
+    pub panel: DeckPanel,
+    pub confirmation: Option<DeckPrompt>,
+    pub locked_ids: std::collections::HashSet<String>,
+    pub auto_factions: Vec<Faction>,
+    pub targets: [usize; 4],
+    pub deck_name: String,
+    pub filters: [usize; 5],
     pub page: usize,
     pub selected_card_id: String,
     pub status_message: String,
@@ -126,6 +151,14 @@ impl Default for CollectionScreenState {
         Self {
             filter_faction: None,
             owned_only: false,
+            deck_only: false,
+            panel: DeckPanel::Collection,
+            confirmation: None,
+            locked_ids: Default::default(),
+            auto_factions: Vec::new(),
+            targets: crate::profile::DEFAULT_DECK_TARGETS,
+            deck_name: String::new(),
+            filters: [0; 5],
             page: 0,
             selected_card_id: "0001".to_string(),
             status_message: "Select a card to inspect supply cap or edit your 40-card deck.".into(),

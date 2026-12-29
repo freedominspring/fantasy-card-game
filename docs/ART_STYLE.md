@@ -1,6 +1,6 @@
 # Fantasy card art style
 
-Status: proposal for Tim's approval. Only six sample cards have been illustrated.
+The 0.8.0 review build includes 1,000 card faces. See the [production review](../art/AUDIT.md) and [current composer](../art/README.md). Publisher approval remains open.
 
 The design page specifies hand-painted classic storybook fantasy with visible brushwork, grounded materials, clear thumbnail silhouettes, and consistent faction palettes. It excludes photorealism, anime, 3D renders, and embedded text. This document makes that direction concrete. The style is original and does not imitate a specific artist.
 
@@ -16,9 +16,9 @@ Original hand-painted early-1990s classic fantasy storybook illustration, tradit
 
 ## Prompt construction
 
-Join, with spaces: the prefix + the faction palette + "Scene: " + the card's `image_idea` (fall back to `suggested_image_idea` if empty). Run `python3 /workspace/fantasy-card-game/art/compose_cards.py --ids 0001 --print-prompts` to print the assembled prompts.
+Join, with spaces: the prefix + the faction palette + "Scene: " + the card's `image_idea` (fall back to `suggested_image_idea` if empty).
 
-Generate at 4:3. The art window is 682 × 512 px, almost exactly 4:3; the composer center-crops only the small difference. Save separate art files as `art/illustrations/<id>.png` (or .jpg/.webp). A card's `art_file`, if set, takes priority and is resolved relative to the directory containing cards.json.
+Generate at 4:3. The art window is 682 × 512 px, almost exactly 4:3; the composer center-crops only the small difference. Save separate art files as `art/illustrations/<id>.png` (or .jpg/.webp).
 
 For consistency, optionally attach `art/illustrations/0001.jpg` as a style reference and tell the generator to match only its brushwork, lighting, and paint texture, not its subject or palette. Do not use another card's reference if it causes the subject to leak into the new image.
 
@@ -58,19 +58,7 @@ Dual-faction cards use both palettes in roughly equal measure and a diagonally s
 
 ## Composing cards
 
-```bash
-cd /workspace/fantasy-card-game/art
-python3 compose_cards.py --ids 0001 0003 0005 0016 0018 0058 --contact-sheet
-python3 compose_cards.py --all --check
-python3 compose_cards.py --ids 0002 --print-prompts
-python3 compose_cards.py --all --skip-missing --out /workspace/fantasy-card-game/art/finished
-```
-
-Use `--cards`, `--art-dir`, and `--out` to change paths. The default contact sheet has three columns; change this with `--contact-columns`. The script does not modify cards.json.
-
-## Fonts
-
-Cinzel (titles), Alegreya (rules and labels), and Liberation Serif (cost, collector, and stat numbers), all under the SIL Open Font License 1.1. Bundled copies and licenses are in `art/fonts/`.
+The [Node composer and packaging guide](../art/README.md) covers individual illustrations, correction sheets, WebP output and installation. The reference design uses Cinzel, Alegreya and Liberation Serif. The 0.8.0 composer uses Liberation Serif for portability with the existing 375 × 525 distribution format.
 
 ## Review checklist
 

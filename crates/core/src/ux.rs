@@ -422,40 +422,39 @@ impl GameState {
                 CardType::Land => self
                     .validate_action(db, &Action::PlayLand { hand_index: idx })
                     .is_ok(),
-                CardType::Soldier => self
-                    .validate_action(
-                        db,
-                        &Action::PlaySoldier {
-                            hand_index: idx,
-                            target: TargetChoice::None,
-                        },
-                    )
-                    .is_ok(),
-                CardType::Relic => self
-                    .validate_action(
-                        db,
-                        &Action::PlayRelic {
-                            hand_index: idx,
-                            target: TargetChoice::None,
-                        },
-                    )
-                    .is_ok(),
-                CardType::Spell => {
-                    let targets = self.valid_targets_for_hand_card(db, player, idx, 0);
+                CardType::Soldier | CardType::Relic => self
+                    .candidate_targets_for_enters(db, player, &def.abilities)
+                    .into_iter()
+                    .any(|target| {
+                        let action = if def.card_type == CardType::Soldier {
+                            Action::PlaySoldier {
+                                hand_index: idx,
+                                target,
+                            }
+                        } else {
+                            Action::PlayRelic {
+                                hand_index: idx,
+                                target,
+                            }
+                        };
+                        self.validate_action(db, &action).is_ok()
+                    }),
+                CardType::Spell => (0..crate::engine::spell_modes(def)).any(|mode| {
+                    let targets = self.valid_targets_for_hand_card(db, player, idx, mode);
                     let x = if def.cost.has_x { 1 } else { 0 };
-                    targets.into_iter().any(|t| {
+                    targets.into_iter().any(|target| {
                         self.validate_action(
                             db,
                             &Action::CastSpell {
                                 hand_index: idx,
                                 chosen_x: x,
-                                mode: 0,
-                                target: t,
+                                mode,
+                                target,
                             },
                         )
                         .is_ok()
                     })
-                }
+                }),
             };
             if can_play {
                 playable.push(idx);
@@ -514,6 +513,7 @@ impl GameState {
                     && p.card_type == CardType::Soldier
                     && !p.tapped
                     && p.cant_attack_or_block_turns == 0
+                    && !p.cant_block_this_turn
                     && self.validate_block_pair(db, p.id, attacker_id).is_ok()
             })
             .map(|p| p.id)

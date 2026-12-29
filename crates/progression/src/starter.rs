@@ -99,6 +99,18 @@ pub fn generate_starter_deck(
     set_id: &str,
     install_seed: u64,
 ) -> Result<GeneratedStarterDeck, CollectionError> {
+    generate_starter_with_choice_limit(db, collection, set_id, install_seed, DECK_SIZE)
+}
+
+/// Additional starters share the set's one-time Choice budget with campaign
+/// and level awards. Reject over-budget candidates before minting any copies.
+pub fn generate_starter_with_choice_limit(
+    db: &CardDatabase,
+    collection: &mut DeviceCollection,
+    set_id: &str,
+    install_seed: u64,
+    choice_limit: usize,
+) -> Result<GeneratedStarterDeck, CollectionError> {
     let mut rng = GameRng::new(install_seed ^ 0x51A7_E2DE_C401);
 
     // 1. Choose 1 or 2 factions (40% mono, 60% dual-faction pair)
@@ -357,12 +369,31 @@ pub fn generate_starter_deck(
         }
     }
 
-    // 5. Mint all 23 non-basic cards from the device's per-set supply
+    // A returning player can earn another starter with a partially depleted
+    // supply. Check the whole deck before charging any of its card costs.
+    deck.extend(non_basics.iter().map(|c| c.id.clone()));
+    if validate_deck(db, &deck).is_err()
+        || non_basics
+            .iter()
+            .filter(|c| c.rarity == Rarity::Choice)
+            .count()
+            > choice_limit
+    {
+        return Err(CollectionError::InsufficientStarterSupply);
+    }
+    for card in &non_basics {
+        let copies = non_basics.iter().filter(|c| c.id == card.id).count() as u32;
+        if copies > collection.remaining_mint_supply(db, set_id, &card.id)
+            || card
+                .ownership_cap
+                .is_some_and(|cap| collection.owned_count(&card.id) + copies > cap)
+        {
+            return Err(CollectionError::InsufficientStarterSupply);
+        }
+    }
     let mut minted = Vec::with_capacity(non_basics.len());
-    for c in &non_basics {
-        let inst = collection.mint_card(db, set_id, &c.id)?;
-        deck.push(c.id.clone());
-        minted.push(inst);
+    for card in &non_basics {
+        minted.push(collection.mint_card(db, set_id, &card.id)?);
     }
 
     let soldier_count = non_basics
@@ -373,8 +404,6 @@ pub fn generate_starter_deck(
         .iter()
         .filter(|c| is_interaction_spell(c))
         .count();
-
-    debug_assert!(validate_deck(db, &deck).is_ok());
 
     Ok(GeneratedStarterDeck {
         seed: install_seed,

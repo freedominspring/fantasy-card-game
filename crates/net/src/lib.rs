@@ -1,20 +1,8 @@
-//! Offline LAN peer-to-peer protocol for two-player duels and atomic trading.
+//! LAN protocol for two-player duels and trading.
 //!
-//! Architecture (per design spec):
-//! - **Discovery:** Host advertises via Android NSD (DNS-SD / mDNS) on shared Wi-Fi,
-//!   with UDP broadcast (`DiscoveryBeacon`), QR code, and manual IP fallbacks, plus
-//!   Android Wi-Fi Direct when no router is available. Peers on other versions are still
-//!   shown in the discovery list, greyed out with their version label.
-//! - **Strict Version Handshake:** Before deck commitment or trading, both peers exchange
-//!   `VersionIdentity` (`game_semver`, `protocol_version`, `card_data_sha256`, and
-//!   `rules_engine_hash`). If any field differs, the match or trade is refused and both
-//!   devices display a clear version-mismatch message pointing to the Releases page.
-//! - **Host-Authoritative Play:** The host runs `fcg-core::GameState` as the single
-//!   authority, validates every `SubmitAction`, broadcasts only permitted hidden-info
-//!   views (`PlayerView`), saves state after every action (2-minute reconnect window),
-//!   and emits a signed post-match audit log.
-//! - **Atomic Trading:** Two-phase commit (`TradePrepare` -> `TradeCommit` / `TradeAbort`)
-//!   ensuring no card copy is ever lost or duplicated on disconnect.
+//! Discovery uses UDP broadcasts. A TCP connection must exchange matching versions
+//! before the host invites a duel or opens a trade. Use a trusted network: this
+//! transport does not authenticate peers or encrypt messages.
 
 pub mod transport;
 
@@ -22,6 +10,7 @@ use fcg_core::state::{
     Action, ActionLogEntry, CombatState, EssencePool, GameResult, GameState, Permanent, Phase,
     PlayerId, StackItem, TimeOfDay,
 };
+use fcg_core::stats::{MatchStats, ProgressionSnapshot};
 use fcg_progression::collection::CardInstance;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,7 +19,7 @@ use std::fmt::{self, Write};
 /// Default LAN discovery UDP port and TCP match port.
 pub const DISCOVERY_UDP_PORT: u16 = 41_900;
 pub const MATCH_TCP_PORT: u16 = 41_901;
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const RECONNECT_TIMEOUT_SECS: u64 = 120;
 pub const GAME_SEMVER: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_URL: &str = "https://github.com/freedominspring/fantasy-card-game/releases";
@@ -60,6 +49,17 @@ pub fn compute_deck_commitment(deck_card_ids: &[String], shuffle_nonce: &str) ->
         let _ = write!(hex, "{:02x}", b);
     }
     hex
+}
+
+/// Both peers prepare the exact same offers, always in host/guest order.
+pub fn trade_offer_hash(
+    trade_id: &str,
+    host_offer: &[CardInstance],
+    guest_offer: &[CardInstance],
+) -> String {
+    let bytes = serde_json::to_vec(&(trade_id, host_offer, guest_offer))
+        .expect("card instances contain only serializable data");
+    sha256_hex(&[&bytes])
 }
 
 /// Compute the canonical SHA-256 hex digest of `cards.json`.
@@ -234,7 +234,7 @@ pub enum SessionMode {
 ///
 /// The opponent's hand contents and deck order are NEVER sent over the wire —
 /// only their counts are included!
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerView {
     pub viewer: PlayerId,
     pub my_life: i32,
@@ -260,6 +260,12 @@ pub struct PlayerView {
     /// Engine-legal actions for the viewer. Empty unless the viewer has priority.
     #[serde(default)]
     pub legal_actions: Vec<Action>,
+    /// At game over send the viewer's statistics, never the full game log.
+    /// The guest fills in elapsed time and progression from their own device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_stats: Option<Box<MatchStats>>,
+    #[serde(default)]
+    pub viewer_conceded: bool,
 }
 
 impl PlayerView {
@@ -290,7 +296,23 @@ impl PlayerView {
             result: state.result,
             last_seq: state.log.len() as u64,
             legal_actions: Vec::new(),
+            final_stats: None,
+            viewer_conceded: state
+                .log
+                .last()
+                .is_some_and(|e| e.actor == viewer && e.action == Action::Concede),
         }
+    }
+
+    /// Auto-pass only an uncontested priority window, never a combat or discard decision.
+    pub fn can_auto_pass(&self) -> bool {
+        self.priority_player == self.viewer
+            && self.result.is_none()
+            && !matches!(
+                self.phase,
+                Phase::BattleDeclareAttackers | Phase::BattleDeclareBlockers | Phase::CloseDiscard
+            )
+            && self.legal_actions == [Action::PassPriority]
     }
 
     /// Build the viewer's projection together with that viewer's legal actions.
@@ -300,17 +322,25 @@ impl PlayerView {
         viewer: PlayerId,
     ) -> Self {
         let mut view = Self::from_state(state, viewer);
-        if !state.is_over() && state.priority_player == viewer {
+        if state.is_over() {
+            view.final_stats = Some(Box::new(MatchStats::compute(
+                db,
+                state,
+                viewer,
+                0,
+                ProgressionSnapshot::default(),
+            )));
+        } else if state.priority_player == viewer {
             view.legal_actions = state.legal_actions(db);
         }
         view
     }
 }
 
-/// Top-level wire envelope sent over encrypted LAN TCP between host and guest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Top-level wire envelope sent over LAN TCP between host and guest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum NetMessage {
-    /// Step 1: Guest initiates pairing with its device ID, public key, and full version fingerprint.
+    /// Guest initiates pairing, host replies with its own identity and version.
     PairingHello {
         version: VersionIdentity,
         device_id: String,
@@ -323,7 +353,13 @@ pub enum NetMessage {
         guest_version: VersionIdentity,
         reason: String,
     },
-    /// Step 2: Both devices confirm the 6-digit pairing code shown on screen.
+    /// The guest only reveals its active deck after accepting the invitation.
+    DuelInvite,
+    /// Host creates a shared trade ID for both sides.
+    TradeOpened {
+        trade_id: String,
+    },
+    /// Reserved for a future pairing code exchange.
     PairingConfirm {
         six_digit_code: String,
     },
@@ -364,7 +400,7 @@ pub enum NetMessage {
         action_log: Vec<ActionLogEntry>,
         host_signature_hex: String,
     },
-    /// Atomic 2PC Trade messages.
+    /// Live trade messages. Both peers prepare before the host decides.
     TradeOfferUpdate {
         trade_id: String,
         offered_cards: Vec<CardInstance>,
@@ -382,6 +418,14 @@ pub enum NetMessage {
     TradeCommit {
         trade_id: String,
     },
+    /// A guest with a durable prepare asks the original host for its saved decision.
+    TradeStatusRequest {
+        trade_id: String,
+    },
+    TradeStatus {
+        trade_id: String,
+        committed: bool,
+    },
     TradeAbort {
         trade_id: String,
         reason: String,
@@ -395,16 +439,17 @@ pub fn validate_pairing_hello(
     host_version: &VersionIdentity,
     msg: &NetMessage,
 ) -> Result<(), NetMessage> {
-    if let NetMessage::PairingHello { version, .. } = msg {
-        if let Err(err) = verify_peer_version(host_version, version) {
-            return Err(NetMessage::VersionMismatchRejected {
-                host_version: host_version.clone(),
-                guest_version: version.clone(),
-                reason: err.user_message(),
-            });
-        }
-    }
-    Ok(())
+    let NetMessage::PairingHello { version, .. } = msg else {
+        return Err(NetMessage::ActionRejected {
+            expected_seq: 0,
+            reason: "Expected LAN version handshake".into(),
+        });
+    };
+    verify_peer_version(host_version, version).map_err(|err| NetMessage::VersionMismatchRejected {
+        host_version: host_version.clone(),
+        guest_version: version.clone(),
+        reason: err.user_message(),
+    })
 }
 
 #[cfg(test)]
@@ -475,6 +520,7 @@ mod tests {
             public_key_hex: "aa".into(),
         };
         assert!(validate_pairing_hello(&local, &ok_hello).is_ok());
+        assert!(validate_pairing_hello(&local, &NetMessage::DuelInvite).is_err());
 
         // 2. Game semver mismatch
         let mut diff_semver = local.clone();
@@ -564,6 +610,27 @@ mod tests {
         let encoded = serde_json::to_string(&env).unwrap();
         let decoded: NetMessage = serde_json::from_str(&encoded).unwrap();
         assert_eq!(env, decoded);
+    }
+
+    #[test]
+    fn guest_auto_pass_waits_for_priority_and_skips_only_forced_passes() {
+        let db = CardDatabase::from_json(include_str!("../../../data/cards.json")).unwrap();
+        let deck = build_starter_deck(&db, Faction::Frost);
+        let state = GameState::new(&db, deck.clone(), deck, 10).unwrap();
+        let mut view = PlayerView::from_state(&state, PlayerId::P1);
+        view.phase = Phase::FirstBuild;
+        view.priority_player = PlayerId::P1;
+        assert!(!view.can_auto_pass());
+        view.legal_actions.push(Action::PassPriority);
+        assert!(view.can_auto_pass());
+        view.priority_player = PlayerId::P0;
+        assert!(!view.can_auto_pass());
+        view.priority_player = PlayerId::P1;
+        view.phase = Phase::BattleDeclareBlockers;
+        assert!(!view.can_auto_pass());
+        view.phase = Phase::FirstBuild;
+        view.legal_actions.push(Action::PlayLand { hand_index: 0 });
+        assert!(!view.can_auto_pass());
     }
 
     #[test]

@@ -88,6 +88,9 @@ fn describe_target_in(
             }
         }
         TargetChoice::TwoPermanents(a, b) => format!("{} + {}", perm_name(*a), perm_name(*b)),
+        TargetChoice::ThreePermanents(a, b, c) => {
+            format!("{} + {} + {}", perm_name(*a), perm_name(*b), perm_name(*c))
+        }
         TargetChoice::DiscardIndex(i) => format!("Discard card #{}", i + 1),
     }
 }
@@ -120,7 +123,9 @@ fn option_for(
     }
     let permanent = match target_of(&action) {
         Some(TargetChoice::Permanent(id)) => Some(*id),
-        Some(TargetChoice::TwoPermanents(a, _)) => Some(*a),
+        Some(TargetChoice::TwoPermanents(a, _) | TargetChoice::ThreePermanents(a, _, _)) => {
+            Some(*a)
+        }
         _ => match &action {
             Action::EquipGear { soldier_id, .. } => Some(*soldier_id),
             _ => None,

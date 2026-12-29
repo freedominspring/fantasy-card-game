@@ -5,7 +5,7 @@
 //! - Past level 30, every 2,000 XP awards cosmetic shards.
 //! - Levels unlock cards and cosmetics only — never bonus stats in multiplayer.
 
-use fcg_core::card::Faction;
+use fcg_core::card::{Faction, Rarity};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -89,9 +89,9 @@ pub const CAMPAIGN_CHAPTERS: [ChapterDef; 6] = [
     },
 ];
 
-/// XP required to advance from `level` to `level + 1` for levels 1..=30.
+/// XP to the next level, or to the next shard award at the level cap.
 pub fn xp_for_level(level: u32) -> u32 {
-    if level <= 30 {
+    if level < 30 {
         200 + 50 * (level.saturating_sub(1))
     } else {
         2_000
@@ -153,6 +153,9 @@ impl PlayerProgress {
 
     /// Check whether a chapter is unlocked (Prologue is always unlocked; Chapter N requires N-1).
     pub fn is_chapter_unlocked(&self, chapter: u8) -> bool {
+        if chapter as usize >= CAMPAIGN_CHAPTERS.len() {
+            return false;
+        }
         if chapter == 0 {
             return true;
         }
@@ -169,29 +172,114 @@ impl PlayerProgress {
         }
     }
 
-    /// Record a campaign battle win and grant appropriate XP/boss rewards.
+    /// Unique award IDs let older saves collect missing first-win and level cards once.
+    /// 34 regular battles + 5 bosses + 12 level cards + 3 × 23 starter cards = 120.
+    pub fn earned_direct_cards(&self, choice_budget: usize) -> Vec<(String, Rarity)> {
+        let mut awards = Vec::new();
+        // After the four Folk prologue wins, all three starter lists are known.
+        // Spread the remaining Choice cards over 27 regular battles. The last
+        // regular battles of chapters 3, 4 and 5 award Renowned instead.
+        let mut choice_progress = 0;
+        for chapter in CAMPAIGN_CHAPTERS {
+            for battle in 0..chapter.regular_battles {
+                let id = format!("ch{}-b{}", chapter.index, battle);
+                let rarity = match (chapter.index, battle) {
+                    (0, _) => Rarity::Folk,
+                    (3..=5, 5) => Rarity::Renowned,
+                    _ => {
+                        choice_progress += choice_budget.min(27);
+                        if choice_progress >= 27 {
+                            choice_progress -= 27;
+                            Rarity::Choice
+                        } else {
+                            Rarity::Folk
+                        }
+                    }
+                };
+                if self.completed_battles.contains(&id) {
+                    awards.push((id, rarity));
+                }
+            }
+            if chapter.has_boss && self.defeated_bosses.contains(&chapter.index) {
+                awards.push((format!("boss-{}", chapter.index), Rarity::Renowned));
+            }
+        }
+        for level in 2..=self.level.min(30) {
+            let rarity = match level {
+                3 | 6 | 9 | 12 => Rarity::Choice,
+                5 | 10 | 15 | 18 | 21 | 24 => Rarity::Renowned,
+                20 | 30 => Rarity::Crown,
+                _ => continue,
+            };
+            awards.push((format!("level-{level}"), rarity));
+        }
+        awards
+    }
+
+    /// Record a campaign win and return XP earned for the post-match summary.
     pub fn record_campaign_win(&mut self, chapter: u8, battle_index: u8, is_boss: bool) -> u32 {
-        if is_boss {
-            let first = self.defeated_bosses.insert(chapter);
-            if first {
+        let Some(def) = CAMPAIGN_CHAPTERS.get(chapter as usize) else {
+            return 0;
+        };
+        if !self.is_chapter_unlocked(chapter)
+            || (is_boss && !def.has_boss)
+            || (!is_boss && battle_index >= def.regular_battles)
+        {
+            return 0;
+        }
+        let first = if is_boss {
+            self.defeated_bosses.insert(chapter)
+        } else {
+            self.completed_battles
+                .insert(format!("ch{chapter}-b{battle_index}"))
+        };
+        let xp = match (first, is_boss) {
+            (true, true) => {
                 self.bonus_boosters_earned += 1;
                 self.bonus_renowned_earned += 1;
-                self.add_xp(
-                    XpActivity::FirstCampaignWin.xp_amount()
-                        + XpActivity::ChapterBossFirstDefeat.xp_amount(),
-                )
-            } else {
-                self.add_xp(XpActivity::ReplayCampaignWin.xp_amount())
-            }
-        } else {
-            let key = format!("ch{}-b{}", chapter, battle_index);
-            let first = self.completed_battles.insert(key);
-            let xp = if first {
                 XpActivity::FirstCampaignWin.xp_amount()
-            } else {
-                XpActivity::ReplayCampaignWin.xp_amount()
-            };
-            self.add_xp(xp)
+                    + XpActivity::ChapterBossFirstDefeat.xp_amount()
+            }
+            (true, false) => XpActivity::FirstCampaignWin.xp_amount(),
+            (false, _) => XpActivity::ReplayCampaignWin.xp_amount(),
+        };
+        self.add_xp(xp);
+        xp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn campaign_reports_xp_and_rewards_each_boss_once() {
+        let mut progress = PlayerProgress::default();
+        assert_eq!(progress.record_campaign_win(1, 0, true), 0);
+        assert_eq!(progress.record_campaign_win(0, 4, false), 0);
+        assert_eq!(progress.record_campaign_win(0, 0, true), 0);
+        assert!(!progress.is_chapter_unlocked(6));
+        for battle in 0..4 {
+            assert_eq!(progress.record_campaign_win(0, battle, false), 150);
         }
+        assert_eq!(progress.record_campaign_win(0, 0, false), 60);
+        assert_eq!(progress.record_campaign_win(1, 0, true), 350);
+        assert_eq!(progress.record_campaign_win(1, 0, true), 60);
+        assert_eq!(progress.total_xp, 1070);
+        assert_eq!(progress.bonus_renowned_earned, 1);
+        assert_eq!(progress.bonus_boosters_earned, progress.level);
+    }
+
+    #[test]
+    fn max_level_keeps_remainder_and_grants_shards_every_two_thousand_xp() {
+        let mut progress = PlayerProgress::default();
+        let to_cap: u32 = (1..30).map(xp_for_level).sum();
+        assert_eq!(progress.add_xp(to_cap + 1999), 29);
+        assert_eq!(progress.level, 30);
+        assert_eq!(progress.cosmetic_shards, 0);
+        assert_eq!(progress.add_xp(2002), 0);
+        assert_eq!(progress.cosmetic_shards, 200);
+        assert_eq!(progress.xp_in_level, 1);
+        assert_eq!(progress.bonus_boosters_earned, 27);
     }
 }

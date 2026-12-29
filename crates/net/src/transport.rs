@@ -7,7 +7,7 @@ use crate::{
     evaluate_discovered_peer, validate_pairing_hello, DiscoveredPeer, DiscoveryBeacon, NetMessage,
     SessionMode, VersionIdentity, DISCOVERY_UDP_PORT, MATCH_TCP_PORT,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
@@ -83,10 +83,12 @@ impl LanDiscovery {
     }
 
     /// Poll incoming UDP beacons and expire peers silent for more than 8 seconds.
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
         let mut buf = [0u8; 4096];
         let now = Instant::now();
-        loop {
+        // Keep discovery work bounded even on a busy Wi-Fi network.
+        for _ in 0..64 {
             match self.socket.recv_from(&mut buf) {
                 Ok((len, src)) => {
                     if let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..len]) {
@@ -95,6 +97,10 @@ impl LanDiscovery {
                         }
                         let evaluated = evaluate_discovered_peer(&self.local_version, beacon);
                         let key = format!("{}@{}", evaluated.beacon.host_device_id, src.ip());
+                        changed |= self
+                            .peers
+                            .get(&key)
+                            .is_none_or(|entry| entry.peer != evaluated);
                         self.peers.insert(
                             key,
                             TrackedPeer {
@@ -109,8 +115,10 @@ impl LanDiscovery {
                 Err(_) => break,
             }
         }
+        let before = self.peers.len();
         self.peers
             .retain(|_, entry| now.duration_since(entry.last_seen) <= Duration::from_secs(8));
+        changed || before != self.peers.len()
     }
 
     /// Insert a peer directly into the discovery list (used for tests and manual IP entries).
@@ -136,17 +144,28 @@ impl LanDiscovery {
                     .beacon
                     .host_display_name
                     .cmp(&b.peer.beacon.host_display_name)
+                    .then_with(|| a.host_ip.cmp(&b.host_ip))
+                    .then_with(|| {
+                        a.peer
+                            .beacon
+                            .host_device_id
+                            .cmp(&b.peer.beacon.host_device_id)
+                    })
             })
         });
         out
     }
 }
 
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MESSAGES_PER_POLL: usize = 32;
+
 /// Framed newline-delimited JSON TCP connection for non-blocking polling in the game loop.
 pub struct LanConnection {
     stream: TcpStream,
     reader: BufReader<TcpStream>,
-    line_buf: String,
+    line_buf: Vec<u8>,
+    pending: VecDeque<u8>,
     pub peer_addr: SocketAddr,
 }
 
@@ -160,7 +179,8 @@ impl LanConnection {
         Ok(Self {
             stream,
             reader: BufReader::new(reader_stream),
-            line_buf: String::new(),
+            line_buf: Vec::new(),
+            pending: VecDeque::new(),
             peer_addr,
         })
     }
@@ -171,37 +191,65 @@ impl LanConnection {
     }
 
     pub fn send(&mut self, msg: &NetMessage) -> io::Result<()> {
-        let mut json = serde_json::to_string(msg)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        json.push('\n');
-        self.stream.write_all(json.as_bytes())?;
-        self.stream.flush()
+        let mut frame =
+            serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        frame.push(b'\n');
+        if frame.len() > MAX_FRAME_BYTES || self.pending.len() + frame.len() > 2 * MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LAN send queue full",
+            ));
+        }
+        self.pending.extend(frame);
+        self.flush_pending()
     }
 
-    /// Drain all complete JSON NetMessage frames currently buffered on the socket.
+    // A non-blocking write may succeed only partially. Keep the unsent suffix
+    // ahead of any subsequent message instead of corrupting the next frame.
+    fn flush_pending(&mut self) -> io::Result<()> {
+        while !self.pending.is_empty() {
+            match self.stream.write(self.pending.as_slices().0) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    self.pending.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode only complete frames so split UTF-8 sequences survive partial reads.
     pub fn poll_messages(&mut self) -> io::Result<Vec<NetMessage>> {
+        self.flush_pending()?;
         let mut out = Vec::new();
-        loop {
-            match self.reader.read_line(&mut self.line_buf) {
+        for _ in 0..MAX_MESSAGES_PER_POLL {
+            let remaining = MAX_FRAME_BYTES - self.line_buf.len();
+            let mut bounded = std::io::Read::take(&mut self.reader, remaining as u64);
+            match bounded.read_until(b'\n', &mut self.line_buf) {
+                // Deliver the last frame (e.g. a rejection) before signalling EOF.
+                Ok(0) if !out.is_empty() => break,
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "LAN peer disconnected",
+                    ))
+                }
+                Ok(_) if self.line_buf.ends_with(b"\n") => {
+                    let msg = serde_json::from_slice(&self.line_buf)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    out.push(msg);
+                    self.line_buf.clear();
+                }
+                Ok(_) if self.line_buf.len() == MAX_FRAME_BYTES => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "LAN frame too large",
                     ));
                 }
-                Ok(_) => {
-                    if self.line_buf.ends_with('\n') {
-                        let trimmed = self.line_buf.trim();
-                        if !trimmed.is_empty() {
-                            let msg: NetMessage = serde_json::from_str(trimmed)
-                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                            out.push(msg);
-                        }
-                        self.line_buf.clear();
-                    } else {
-                        break;
-                    }
-                }
+                Ok(_) => break,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             }
@@ -248,8 +296,9 @@ impl LanHostListener {
             Ok(()) => Ok(()),
             Err(rej) => {
                 let reason = match &rej {
-                    NetMessage::VersionMismatchRejected { reason, .. } => reason.clone(),
-                    _ => "Version mismatch".to_string(),
+                    NetMessage::VersionMismatchRejected { reason, .. }
+                    | NetMessage::ActionRejected { reason, .. } => reason.clone(),
+                    _ => "Invalid handshake".to_string(),
                 };
                 let _ = conn.send(&rej);
                 Err(reason)
@@ -295,6 +344,25 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_unicode_frame_and_final_message_survive_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut receiver = LanConnection::from_stream(listener.accept().unwrap().0).unwrap();
+        let message = NetMessage::TradeAbort {
+            trade_id: "trade".into(),
+            reason: "Cancelled — player left".into(),
+        };
+        let mut wire = serde_json::to_vec(&message).unwrap();
+        wire.push(b'\n');
+        let split = wire.iter().position(|b| !b.is_ascii()).unwrap() + 1;
+        sender.write_all(&wire[..split]).unwrap();
+        assert!(receiver.poll_messages().unwrap().is_empty());
+        sender.write_all(&wire[split..]).unwrap();
+        drop(sender);
+        assert_eq!(wait_for_messages(&mut receiver), vec![message]);
+    }
+
+    #[test]
     fn tcp_handshake_rejects_mismatched_version_with_reason() {
         let cards_json = include_str!("../../../data/cards.json");
         let host_ver = VersionIdentity::current(cards_json);
@@ -324,6 +392,7 @@ mod tests {
         let msgs = wait_for_messages(&mut host_conn);
         let err = host.gate_hello(&mut host_conn, &msgs[0]).unwrap_err();
         assert!(err.contains("0.4.0"));
+        drop(host_conn);
 
         let guest_msgs = wait_for_messages(&mut guest_conn);
         assert!(matches!(

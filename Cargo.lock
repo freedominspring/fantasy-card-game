@@ -1359,6 +1359,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "chrono"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
+dependencies = [
+ "iana-time-zone",
+ "num-traits",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1871,7 +1882,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fcg-ai"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "fcg-core",
  "serde",
@@ -1879,20 +1890,20 @@ dependencies = [
 
 [[package]]
 name = "fcg-cli"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "fcg-ai",
  "fcg-core",
- "fcg-net",
  "fcg-progression",
  "serde_json",
 ]
 
 [[package]]
 name = "fcg-client"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "bevy",
+ "chrono",
  "fcg-ai",
  "fcg-core",
  "fcg-net",
@@ -1903,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "fcg-core"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1912,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "fcg-net"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "fcg-core",
  "fcg-progression",
@@ -1924,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "fcg-progression"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "fcg-core",
  "serde",
@@ -2345,6 +2356,30 @@ name = "hound"
 version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
+
+[[package]]
+name = "iana-time-zone"
+version = "0.1.65"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
+dependencies = [
+ "android_system_properties",
+ "core-foundation-sys",
+ "iana-time-zone-haiku",
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "iana-time-zone-haiku"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "image"

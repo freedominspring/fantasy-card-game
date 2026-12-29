@@ -4,6 +4,17 @@
 
 An **offline-first, cross-platform (Windows & Android / Android TV) fantasy trading card game** written in Rust — 1,000 data-driven cards, zero microtransactions, a 10-year per-set progression economy, smart Determinized MCTS AI, and local LAN P2P duels & atomic card trading.
 
+## Animated table
+
+Version 0.8.0 uses Bevy to animate the hand, battlefield, spells, combat, pack reveals and match results. Rotate a phone during a match or resize the desktop window. Portrait and landscape use separate table paintings and the same live match.
+
+- Tap or click a hand card to play it. You can also drag it upward to play. Pull it sideways or downward to cancel.
+- Hold a hand card still for about half a second and release to inspect it. Keyboard and gamepad users can press I or Y on a focused card.
+- Use **Moves** for the complete set of legal actions. The active player, priority and battle phase appear on the center strip.
+- In **Settings**, choose **Motion · Reduced** to skip dramatic effects and show rewards immediately. Your profile remembers this setting.
+
+The menu, board and typefaces are embedded in the client. The [card pack](art/README.md) provides all 1,000 faces separately for local builds. The Windows and Android release packages include the pack.
+
 ## Download
 Pre-built **Android (`.apk`)** and **Windows x64 (`.zip`)** releases (with `SHA256SUMS.txt`) are published on the **[GitHub Releases](https://github.com/freedominspring/fantasy-card-game/releases)** page.
 
@@ -13,6 +24,9 @@ Pre-built **Android (`.apk`)** and **Windows x64 (`.zip`)** releases (with `SHA2
 git clone https://github.com/freedominspring/fantasy-card-game.git
 cd fantasy-card-game
 git lfs install --local
+
+# Optional matching card pack (requires gh and Python 3)
+./scripts/install_card_art.sh
 
 # Format check, strict Clippy, and full workspace test suite
 ./scripts/ci-check.sh
@@ -35,6 +49,14 @@ cargo run --release -p fcg-cli -- mcts-bench 20 80
 # Test randomized fresh-install starter deck spread
 cargo run --release -p fcg-cli -- starter-balance 10 8 20
 ```
+
+## Playing the desktop client
+
+Run `cargo run -p fcg-client --features gui --bin fantasy-card-game` from the repository root. Linux builds need the ALSA and udev development packages. Add `-- --smoke-test` to check game systems without opening a window. For all controller and UI tests run `cargo test -p fcg-client --features gui --lib`.
+
+In **Collection & Deck**, select a card and choose **Inspect** to enlarge its face. Save a copy before changing your deck. Lock cards you want to keep during auto-fill. **Quests** tracks local match objectives and holds rewards until you claim them. For a LAN game, both devices need matching versions. Connect on a trusted local network, then have the host invite a duel or open a trade.
+
+See [card installation and packaging](art/README.md) for the 1,000-face pack, asset verification, and test APK signing notes.
 
 ## Workspace Crates
 - **`fcg-core`** — Authoritative rules engine, 1,000-card 100%-coverage ability compiler, and MTG Arena-inspired UX API (`ux.rs`).

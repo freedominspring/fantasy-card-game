@@ -1,116 +1,105 @@
 #!/usr/bin/env bash
-# Rebuild Windows x64 portable zip + Android arm64 signed APK with all finished card art bundled.
-# Card art & build binaries stay strictly outside Git (release assets only).
+# Build from the exact workspace sources and the reviewed, release-sized WebP pack.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-$(grep -m1 '^version = ' "$REPO_DIR/Cargo.toml" | cut -d'"' -f2)}"
-ART_SRC_DIR="${ART_SRC_DIR:-/workspace/fantasy-card-game/art/cards}"
-OUT_DIR="${OUT_DIR:-/workspace/fantasy-card-game-builds}"
-ART_CACHE="$OUT_DIR/art-cache"
-STAGE_ASSETS="$OUT_DIR/stage-assets"
-
-export PATH="$HOME/.cargo/bin:$PATH"
+cd "$REPO_DIR"
+VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+if [[ "${1:-$VERSION}" != "$VERSION" ]] || ! grep -Fq "android:versionName=\"$VERSION\"" android/AndroidManifest.xml; then
+    echo "Release, Cargo and Android versions must agree." >&2
+    exit 1
+fi
+ART_SRC_DIR="${ART_SRC_DIR:-$REPO_DIR/art/cards}"
+OUT_DIR="${OUT_DIR:-$REPO_DIR/../fantasy-card-game-builds}"
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+STAGE="$(mktemp -d "$OUT_DIR/.stage-XXXXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+WIN_STAGE="$STAGE/windows"
+APK_STAGE="$STAGE/android"
+PREFIX="fantasy-card-game-v$VERSION"
+WIN_TARGET="${WIN_TARGET:-${CARGO_TARGET_DIR:-target}}"
+ANDROID_TARGET="${ANDROID_TARGET:-${CARGO_TARGET_DIR:-target}}"
 export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
-export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-sdk/ndk/27.2.12479018}"
+export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.2.12479018}"
 BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
-mkdir -p "$OUT_DIR" "$ART_CACHE" "$STAGE_ASSETS/cards"
+echo "Checking all card faces"
+node art/check.mjs "$ART_SRC_DIR"
+mkdir -p "$WIN_STAGE/data" "$WIN_STAGE/assets/cards" "$APK_STAGE/lib/arm64-v8a"
+cp "$ART_SRC_DIR"/*.webp "$WIN_STAGE/assets/cards/"
+(cd "$WIN_STAGE" && zip -q -0 -r "$STAGE/$PREFIX-cards.zip" assets)
 
-echo "=== [1/4] Syncing & compressing finished card art from $ART_SRC_DIR ==="
-python3 - "$ART_SRC_DIR" "$ART_CACHE" "$STAGE_ASSETS/cards" <<'PY'
-import os, sys, shutil
-from PIL import Image
-
-src_dir, cache_dir, stage_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-os.makedirs(cache_dir, exist_ok=True)
-if os.path.exists(stage_dir):
-    shutil.rmtree(stage_dir)
-os.makedirs(stage_dir, exist_ok=True)
-
-converted = 0
-reused = 0
-if os.path.isdir(src_dir):
-    for name in sorted(os.listdir(src_dir)):
-        if not (name.endswith(".png") or name.endswith(".webp")):
-            continue
-        card_id = name.split("-")[0].split(".")[0]
-        if not card_id.isdigit():
-            continue
-        src_path = os.path.join(src_dir, name)
-        cache_path = os.path.join(cache_dir, f"{card_id}.webp")
-        stage_path = os.path.join(stage_dir, f"{card_id}.webp")
-        if os.path.exists(cache_path) and os.path.getmtime(cache_path) >= os.path.getmtime(src_path):
-            reused += 1
-        else:
-            with Image.open(src_path) as im:
-                im = im.convert("RGB")
-                im = im.resize((375, 525), Image.Resampling.LANCZOS)
-                im.save(cache_path, "WEBP", quality=82, method=4)
-            converted += 1
-        shutil.copy2(cache_path, stage_path)
-
-total = converted + reused
-print(f"Art bundled: {total} cards ({converted} newly converted, {reused} cached) -> {stage_dir}")
-PY
-
-echo "=== [2/4] Building Windows x64 portable zip ==="
-cd "$REPO_DIR"
-cargo build -p fcg-client --features gui --release --target x86_64-pc-windows-gnu --bin fantasy-card-game
-WIN_STAGE="/tmp/fcg-win-stage-$VERSION"
-rm -rf "$WIN_STAGE"
-mkdir -p "$WIN_STAGE/data" "$WIN_STAGE/assets/cards"
-cp "target/x86_64-pc-windows-gnu/release/fantasy-card-game.exe" "$WIN_STAGE/fantasy-card-game.exe"
+echo "Building Windows x64"
+cargo build --locked -p fcg-client --features gui --release --target x86_64-pc-windows-gnu \
+    --target-dir "$WIN_TARGET" --bin fantasy-card-game
+cp "$WIN_TARGET/x86_64-pc-windows-gnu/release/fantasy-card-game.exe" "$WIN_STAGE/"
 x86_64-w64-mingw32-strip "$WIN_STAGE/fantasy-card-game.exe"
-cp "$REPO_DIR/LICENSE" "$WIN_STAGE/LICENSE"
-cp "$REPO_DIR/data/credits.json" "$REPO_DIR/data/sfx.json" "$WIN_STAGE/data/"
-cp -a "$STAGE_ASSETS/cards/." "$WIN_STAGE/assets/cards/"
+cp LICENSE crates/client/ui/OFL-*.txt "$WIN_STAGE/"
+mkdir -p "$APK_STAGE/licenses"
+cp LICENSE crates/client/ui/OFL-*.txt "$APK_STAGE/licenses/"
+cp data/credits.json data/sfx.json "$WIN_STAGE/data/"
 cat > "$WIN_STAGE/README.txt" <<EOF
 Fantasy Card Game v$VERSION — Windows x64 Portable
 By Melodium House (https://MelodiumHouse.com) — MIT License
 
-Run fantasy-card-game.exe to play!
-Supports Mouse & Keyboard, Xbox/XInput Controllers, and LAN Multiplayer & Trading.
-Bundled card art is in assets/cards/ (cards not yet drawn use faction placeholders).
+Extract the whole archive and run fantasy-card-game.exe.
+Keep the assets folder beside the executable. It contains all 1,000 cards.
+For LAN play or trades, use the same game version on both devices.
 EOF
+(cd "$WIN_STAGE" && zip -q -r "$STAGE/$PREFIX-windows-x64.zip" .)
 
-WIN_ZIP="$OUT_DIR/fantasy-card-game-v$VERSION-windows-x64.zip"
-rm -f "$WIN_ZIP"
-(cd "$WIN_STAGE" && zip -q -r "$WIN_ZIP" .)
-rm -rf "$WIN_STAGE"
-
-echo "=== [3/4] Building Android arm64-v8a signed APK ==="
+echo "Building Android arm64"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android34-clang"
 export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android34-clang"
 export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android34-clang++"
 export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
 export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
-
-cargo build -p fcg-client --lib --features gui --release --target aarch64-linux-android
-
-APK_STAGE="/tmp/fcg-apk-stage-$VERSION"
-rm -rf "$APK_STAGE"
-mkdir -p "$APK_STAGE/lib/arm64-v8a"
-cp "target/aarch64-linux-android/release/libfcg_client.so" "$APK_STAGE/lib/arm64-v8a/libfcg_client.so"
+# Oboe uses C++. Link the NDK runtime into our only shared object and fail
+# at build time if any native symbol would be missing on the device.
+cargo rustc --locked -p fcg-client --features gui --release --target aarch64-linux-android \
+    --target-dir "$ANDROID_TARGET" --lib -- \
+    -C link-arg=-lc++_static -C link-arg=-lc++abi -C link-arg=-lunwind \
+    -C link-arg=-Wl,--no-undefined,-z,max-page-size=16384
+cp "$ANDROID_TARGET/aarch64-linux-android/release/libfcg_client.so" "$APK_STAGE/lib/arm64-v8a/"
 "$NDK_BIN/llvm-strip" --strip-unneeded "$APK_STAGE/lib/arm64-v8a/libfcg_client.so"
-
-"$BUILD_TOOLS/aapt2" link   -o "$APK_STAGE/unaligned.apk"   -I "$ANDROID_HOME/platforms/android-34/android.jar"   --manifest "$REPO_DIR/android/AndroidManifest.xml"   -A "$STAGE_ASSETS"   --min-sdk-version 26   --target-sdk-version 34
-
-(cd "$APK_STAGE" && zip -q -0 -r unaligned.apk lib/)
+node art/launcher.mjs "$APK_STAGE/res/drawable-xhdpi"
+"$BUILD_TOOLS/aapt2" compile --dir "$APK_STAGE/res" -o "$APK_STAGE/resources.zip"
+"$BUILD_TOOLS/aapt2" link -o "$APK_STAGE/unaligned.apk" \
+    -I "$ANDROID_HOME/platforms/android-34/android.jar" \
+    --manifest android/AndroidManifest.xml -A "$WIN_STAGE/assets" \
+    --min-sdk-version 26 --target-sdk-version 34 "$APK_STAGE/resources.zip"
+# With Build Tools 34, compress and extract native libraries at install
+# time so 16 KiB-page devices do not mmap a 4 KiB-aligned ZIP entry.
+(cd "$APK_STAGE" && zip -q -6 -r unaligned.apk lib/ licenses/)
 "$BUILD_TOOLS/zipalign" -f -p 4 "$APK_STAGE/unaligned.apk" "$APK_STAGE/aligned.apk"
 
+# For local pre-releases only. Never include the debug key in an upload.
 KEYSTORE="$OUT_DIR/debug.keystore"
-if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -v     -keystore "$KEYSTORE"     -storepass android     -alias androiddebugkey     -keypass android     -keyalg RSA     -keysize 2048     -validity 10000     -dname "CN=Melodium House Debug,O=Melodium House,C=US" >/dev/null 2>&1
+if [[ ! -f "$KEYSTORE" ]]; then
+    keytool -genkeypair -keystore "$KEYSTORE" -storepass android -alias androiddebugkey \
+        -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+        -dname "CN=Melodium House Debug,O=Melodium House,C=US"
 fi
-
-APK_OUT="$OUT_DIR/fantasy-card-game-v$VERSION-android.apk"
-"$BUILD_TOOLS/apksigner" sign   --ks "$KEYSTORE"   --ks-pass pass:android   --ks-key-alias androiddebugkey   --key-pass pass:android   --out "$APK_OUT"   "$APK_STAGE/aligned.apk"
-rm -rf "$APK_STAGE" "$STAGE_ASSETS"
-
-echo "=== [4/4] Verifying APK & writing SHA256SUMS.txt ==="
+APK_OUT="$STAGE/$PREFIX-android.apk"
+"$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
+    --ks-key-alias androiddebugkey --key-pass pass:android --out "$APK_OUT" "$APK_STAGE/aligned.apk"
 "$BUILD_TOOLS/apksigner" verify --verbose "$APK_OUT"
-(cd "$OUT_DIR" && sha256sum "fantasy-card-game-v$VERSION-android.apk" "fantasy-card-game-v$VERSION-windows-x64.zip" > SHA256SUMS.txt)
-ls -lh "$APK_OUT" "$WIN_ZIP" "$OUT_DIR/SHA256SUMS.txt"
+
+echo "Verifying packaged card bytes and generating checksums"
+python3 - "$STAGE" "$PREFIX" <<'PY'
+from pathlib import Path
+from sys import argv
+from zipfile import ZipFile
+stage = Path(argv[1])
+files = list((stage / "windows/assets/cards").glob("*.webp"))
+for suffix in ("-windows-x64.zip", "-android.apk", "-cards.zip"):
+    with ZipFile(stage / (argv[2] + suffix)) as archive:
+        for path in files:
+            if archive.read("assets/cards/" + path.name) != path.read_bytes():
+                raise ValueError(f"Wrong image in {suffix}: {path.name}")
+PY
+(cd "$STAGE" && sha256sum "$PREFIX-android.apk" "$PREFIX-windows-x64.zip" "$PREFIX-cards.zip" > SHA256SUMS.txt)
+mv "$STAGE/$PREFIX-android.apk" "$STAGE/$PREFIX-windows-x64.zip" "$STAGE/$PREFIX-cards.zip" "$STAGE/SHA256SUMS.txt" "$OUT_DIR/"
 cat "$OUT_DIR/SHA256SUMS.txt"

@@ -25,7 +25,14 @@ pub fn default_save_dir() -> String {
 
 #[cfg(target_os = "android")]
 pub fn default_save_dir() -> String {
-    "/data/data/com.freedominspring.fantasycardgame/files/saves".to_string()
+    #[cfg(feature = "gui")]
+    if let Some(dir) = bevy::window::ANDROID_APP
+        .get()
+        .and_then(|app| app.internal_data_path())
+    {
+        return dir.join("saves").to_string_lossy().into_owned();
+    }
+    "/data/data/com.melodiumhouse.fantasycardgame/files/saves".to_string()
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "android")))]

@@ -221,6 +221,7 @@ pub enum TargetChoice {
     Player(PlayerId),
     TwoPermanents(PermanentId, PermanentId),
     DiscardIndex(usize),
+    ThreePermanents(PermanentId, PermanentId, PermanentId),
 }
 
 /// An item waiting on the LIFO response stack.

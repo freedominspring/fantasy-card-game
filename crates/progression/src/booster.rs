@@ -5,6 +5,7 @@ use crate::collection::{CardInstance, DeviceCollection};
 use fcg_core::card::{CardDatabase, Rarity};
 use fcg_core::rng::GameRng;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Spec constants for the 30-minute, 14-card booster cadence.
 pub const SECONDS_PER_BOOSTER: u64 = 30 * 60; // 1,800 seconds
@@ -69,8 +70,15 @@ pub struct PityState {
 /// Outcome of opening a 14-card booster pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BoosterOutcome {
-    Opened { cards: Vec<CardInstance> },
-    SetExhausted { bonus_xp: u32, cosmetic_shards: u32 },
+    Opened {
+        cards: Vec<CardInstance>,
+    },
+    SetExhausted {
+        bonus_xp: u32,
+        cosmetic_shards: u32,
+    },
+    /// Remaining supply exists, but every available card is at its ownership cap.
+    OwnershipFull,
 }
 
 /// Pre-bucketed card IDs by rarity tier for fast booster sampling.
@@ -140,6 +148,7 @@ pub fn open_booster_with_buckets(
         };
     }
 
+    let mut pool = RewardPool::new(db, buckets, collection, set_id);
     let mut slot_rarities = Vec::with_capacity(CARDS_PER_BOOSTER);
     for _ in 0..9 {
         slot_rarities.push(Rarity::Folk);
@@ -163,25 +172,18 @@ pub fn open_booster_with_buckets(
     let mut got_crown = false;
 
     for target_rarity in slot_rarities {
-        let Some(actual_rarity) =
-            pick_available_rarity(db, buckets, collection, set_id, target_rarity)
-        else {
+        let Some((actual_rarity, card_id)) = pool.draw(target_rarity, rng) else {
             break;
         };
-        let Some(card_id) =
-            sample_card_in_tier(db, buckets, collection, set_id, actual_rarity, rng)
-        else {
-            break;
-        };
-        if let Ok(inst) = collection.mint_card(db, set_id, &card_id) {
-            if actual_rarity == Rarity::Crown {
-                got_crown = true;
-                got_renowned_plus = true;
-            } else if actual_rarity == Rarity::Renowned {
-                got_renowned_plus = true;
-            }
+        if let Ok(inst) = collection.mint_card(db, set_id, card_id) {
+            got_crown |= actual_rarity == Rarity::Crown;
+            got_renowned_plus |= actual_rarity >= Rarity::Renowned;
             pulled.push(inst);
         }
+    }
+
+    if pulled.is_empty() {
+        return BoosterOutcome::OwnershipFull;
     }
 
     if got_renowned_plus {
@@ -198,68 +200,85 @@ pub fn open_booster_with_buckets(
     BoosterOutcome::Opened { cards: pulled }
 }
 
-fn pick_available_rarity(
-    db: &CardDatabase,
-    buckets: &RarityBuckets,
-    collection: &DeviceCollection,
-    set_id: &str,
-    desired: Rarity,
-) -> Option<Rarity> {
-    let order = [
+/// A pack draws without replacement. Count ownership once instead of scanning
+/// a potentially 100,000-card collection for every candidate in every slot.
+struct RewardPool<'a> {
+    tiers: [Vec<(&'a str, usize, bool)>; 4],
+}
+
+impl<'a> RewardPool<'a> {
+    const ORDER: [Rarity; 4] = [
         Rarity::Folk,
         Rarity::Choice,
         Rarity::Renowned,
         Rarity::Crown,
     ];
-    let idx = order.iter().position(|&r| r == desired)?;
 
-    let has_supply = |r: Rarity| {
-        buckets
-            .ids(r)
-            .iter()
-            .any(|id| collection.remaining_mint_supply(db, set_id, id) > 0)
-    };
-
-    if has_supply(desired) {
-        return Some(desired);
-    }
-    for &r in &order[idx + 1..] {
-        if has_supply(r) {
-            return Some(r);
+    fn new(
+        db: &CardDatabase,
+        buckets: &'a RarityBuckets,
+        collection: &DeviceCollection,
+        set_id: &str,
+    ) -> Self {
+        let mut owned = HashMap::new();
+        for card in &collection.owned {
+            *owned.entry(card.card_id.as_str()).or_insert(0u32) += 1;
         }
+        let tiers = Self::ORDER.map(|rarity| {
+            buckets
+                .ids(rarity)
+                .iter()
+                .filter_map(|id| {
+                    let card = db.get(id)?;
+                    let count = owned.get(id.as_str()).copied().unwrap_or(0);
+                    let remaining = collection.remaining_mint_supply(db, set_id, id);
+                    if remaining == 0 || card.ownership_cap.is_some_and(|cap| count >= cap) {
+                        return None;
+                    }
+                    Some((id.as_str(), remaining as usize, count < 3))
+                })
+                .collect()
+        });
+        Self { tiers }
     }
-    order[..idx].iter().rev().find(|&&r| has_supply(r)).copied()
+
+    fn draw(&mut self, desired: Rarity, rng: &mut GameRng) -> Option<(Rarity, &'a str)> {
+        let idx = Self::ORDER.iter().position(|&r| r == desired)?;
+        // Upgrade exhausted tiers first, then downgrade if no higher tier is available.
+        let tier = (idx..self.tiers.len())
+            .chain((0..idx).rev())
+            .find(|&i| !self.tiers[i].is_empty())?;
+        let cards = &mut self.tiers[tier];
+        let prefer_missing = cards.iter().any(|&(_, _, missing)| missing);
+        let mut eligible = cards
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, missing))| !prefer_missing || *missing);
+        let total = eligible.clone().map(|(_, (_, weight, _))| *weight).sum();
+        let mut roll = rng.gen_range(total);
+        let (index, _) = eligible.find(|(_, (_, weight, _))| {
+            if roll < *weight {
+                return true;
+            }
+            roll -= *weight;
+            false
+        })?;
+        Some((Self::ORDER[tier], cards.swap_remove(index).0))
+    }
 }
 
-fn sample_card_in_tier(
+/// Campaign and level rewards obey the same supply, ownership and rollover rules as packs.
+pub fn mint_reward(
     db: &CardDatabase,
-    buckets: &RarityBuckets,
-    collection: &DeviceCollection,
+    collection: &mut DeviceCollection,
     set_id: &str,
     rarity: Rarity,
     rng: &mut GameRng,
-) -> Option<String> {
-    let mut below_three: Vec<&str> = Vec::new();
-    let mut all_available: Vec<&str> = Vec::new();
-
-    for id in buckets.ids(rarity) {
-        if collection.remaining_mint_supply(db, set_id, id) > 0 {
-            all_available.push(id.as_str());
-            if collection.owned_count(id) < 3 {
-                below_three.push(id.as_str());
-            }
-        }
-    }
-
-    let pool = if !below_three.is_empty() {
-        &below_three
-    } else {
-        &all_available
-    };
-    if pool.is_empty() {
-        return None;
-    }
-    Some(pool[rng.gen_range(pool.len())].to_string())
+) -> Option<CardInstance> {
+    let buckets = RarityBuckets::from_db(db);
+    let mut pool = RewardPool::new(db, &buckets, collection, set_id);
+    let (_, card_id) = pool.draw(rarity, rng)?;
+    collection.mint_card(db, set_id, card_id).ok()
 }
 
 /// Result of simulating the 10-year supply economy at a given daily play rate.
@@ -405,5 +424,82 @@ pub fn simulate_set_exhaustion(
         total_boosters_opened: total_boosters,
         play_boosters_needed: play_boosters,
         years_to_exhaustion: years,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn packs_have_distinct_non_basics_and_skip_cards_at_the_ownership_cap() {
+        let db = CardDatabase::from_json(include_str!("../../../data/cards.json")).unwrap();
+        let mut collection = DeviceCollection::new("fixture");
+        let mut pity = PityState::default();
+        let mut rng = GameRng::new(1);
+        let card = db.get("0001").unwrap();
+        let instance = collection.mint_card(&db, "base", &card.id).unwrap();
+        for index in 1..card.ownership_cap.unwrap() {
+            let mut traded = instance.clone();
+            traded.serial = format!("foreign-{index}");
+            collection.receive_from_trade(&db, traded).unwrap();
+        }
+
+        // The sole available Folk ID is owned up to its cap, so all nine Folk
+        // slots should roll up to Choice, yielding a full pack of unique cards.
+        let mut buckets = RarityBuckets::from_db(&db);
+        buckets.folk = vec![card.id.clone()];
+        for _ in 0..10 {
+            let outcome = open_booster_with_buckets(
+                &db,
+                &buckets,
+                &mut collection,
+                &mut pity,
+                "base",
+                &mut rng,
+            );
+            let BoosterOutcome::Opened { cards } = outcome else {
+                panic!("pack should open");
+            };
+            let ids: HashSet<_> = cards.iter().map(|c| &c.card_id).collect();
+            assert_eq!(ids.len(), CARDS_PER_BOOSTER);
+            assert!(ids
+                .into_iter()
+                .all(|id| db.get(id).unwrap().rarity >= Rarity::Choice));
+        }
+        let before = pity.clone();
+        buckets.choice.clear();
+        buckets.renowned.clear();
+        buckets.crown.clear();
+        assert_eq!(
+            open_booster_with_buckets(&db, &buckets, &mut collection, &mut pity, "base", &mut rng),
+            BoosterOutcome::OwnershipFull
+        );
+        assert_eq!(pity, before);
+        assert_eq!(collection.minted_count("base", &card.id), 1);
+    }
+
+    #[test]
+    fn prefer_missing_cards_and_weight_by_remaining_supply() {
+        let mut rng = GameRng::new(337);
+        let mut common = 0;
+        for _ in 0..1000 {
+            let mut pool = RewardPool {
+                tiers: [
+                    vec![("one", 1, true), ("nine", 9, true), ("owned", 200, false)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ],
+            };
+            let first = pool.draw(Rarity::Folk, &mut rng).unwrap().1;
+            common += usize::from(first == "nine");
+            let second = pool.draw(Rarity::Folk, &mut rng).unwrap().1;
+            assert_ne!(first, second);
+            assert_eq!(pool.draw(Rarity::Folk, &mut rng).unwrap().1, "owned");
+            assert!(pool.draw(Rarity::Folk, &mut rng).is_none());
+        }
+        assert!((850..=950).contains(&common));
     }
 }

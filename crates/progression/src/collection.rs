@@ -54,6 +54,8 @@ pub struct DeviceCollection {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CollectionError {
+    #[error("Not enough available cards to build a legal starter deck")]
+    InsufficientStarterSupply,
     #[error("Unknown card ID '{0}'")]
     UnknownCard(String),
     #[error("Mint supply cap exhausted for card '{0}' in set '{1}'")]

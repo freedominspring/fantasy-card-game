@@ -682,6 +682,382 @@ mod tests {
     }
 
     #[test]
+    fn bulk_combat_replays_once_and_records_real_stats_after_draining_events() {
+        use crate::stats::{MatchStats, ProgressionSnapshot};
+        use crate::ux::GameEvent;
+
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        put_permanent(&mut g, &db, PlayerId::P0, "Vampire", false);
+        let mut replay = g.clone();
+        for action in [
+            Action::PassPriority,
+            Action::AttackWithAll,
+            Action::NoBlocks,
+            Action::PassPriority,
+            Action::Concede,
+        ] {
+            g.apply_action(&db, action).unwrap();
+        }
+        assert_eq!(g.log.len(), 5);
+        for entry in &g.log {
+            replay.apply_action(&db, entry.action.clone()).unwrap();
+        }
+        assert_eq!(g, replay);
+
+        let events = g.drain_events();
+        assert!(matches!(
+            events.last(),
+            Some(GameEvent::MatchEnded {
+                winner: Some(PlayerId::P0)
+            })
+        ));
+        assert!(events.contains(&GameEvent::DamageDealt {
+            target_player: Some(PlayerId::P1),
+            target_permanent: None,
+            amount: 3,
+            is_combat: true,
+        }));
+        let stats = MatchStats::compute(&db, &g, PlayerId::P0, 15, ProgressionSnapshot::default());
+        assert_eq!(stats.life_graph.len(), 3);
+        assert_eq!(
+            (stats.life_graph[1].my_life, stats.life_graph[1].opp_life),
+            (23, 17)
+        );
+        assert_eq!(stats.damage_dealt, 3);
+        assert_eq!(stats.largest_hit, 3);
+        assert_eq!(stats.mvp_card.unwrap().name, "Vampire");
+        let defender =
+            MatchStats::compute(&db, &g, PlayerId::P1, 15, ProgressionSnapshot::default());
+        assert_eq!(defender.damage_taken, 3);
+        assert!(defender.mvp_card.is_none());
+    }
+
+    #[test]
+    fn combat_only_spells_have_a_playable_timing_window() {
+        let db = load_db();
+        for id in ["0666", "0682", "0795", "0819"] {
+            let mut game = setup_clean_game(&db);
+            let attacker = put_permanent(&mut game, &db, PlayerId::P0, "Orc Foot Soldiers", false);
+            let (caster, land) = if id.starts_with("06") {
+                (PlayerId::P0, "Sand Dunes")
+            } else {
+                (PlayerId::P1, "Green Plains")
+            };
+            for _ in 0..3 {
+                put_permanent(&mut game, &db, caster, land, false);
+            }
+            game.player_mut(caster).hand.push(id.into());
+            game.apply_action(&db, Action::PassPriority).unwrap();
+            game.apply_action(&db, Action::AttackWithAll).unwrap();
+            let cast = Action::CastSpell {
+                hand_index: 0,
+                chosen_x: 0,
+                mode: 0,
+                target: TargetChoice::Permanent(attacker),
+            };
+            assert_eq!(game.priority_player, caster, "{id}");
+            assert!(game.legal_actions(&db).contains(&cast), "{id}");
+            game.apply_action(&db, cast).unwrap();
+        }
+    }
+
+    #[test]
+    fn combat_replies_are_playable_and_prevention_does_not_disable_blockers() {
+        use crate::stats::{MatchStats, ProgressionSnapshot};
+
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        let attacker = put_permanent(&mut g, &db, PlayerId::P0, "Orc Foot Soldiers", false);
+        let blocker = put_permanent(&mut g, &db, PlayerId::P1, "Halfling Foot Soldiers", false);
+        put_permanent(&mut g, &db, PlayerId::P0, "Sand Dunes", false);
+        put_permanent(&mut g, &db, PlayerId::P1, "Forest", false);
+        g.players[0]
+            .hand
+            .push(db.get_by_name("War Charge").unwrap().id.clone());
+        g.players[1]
+            .hand
+            .push(db.get_by_name("Pixie Serenade").unwrap().id.clone());
+        let reply = Action::CastSpell {
+            hand_index: 0,
+            chosen_x: 0,
+            mode: 0,
+            target: TargetChoice::Permanent(attacker),
+        };
+        assert!(!g.legal_actions(&db).contains(&reply));
+        g.apply_action(&db, Action::PassPriority).unwrap();
+        g.apply_action(&db, Action::AttackWithAll).unwrap();
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            assert_eq!(g.priority_player, actor);
+            assert!(g.legal_actions(&db).contains(&reply));
+            g.apply_action(&db, reply.clone()).unwrap();
+        }
+        while !g.stack.is_empty() {
+            g.apply_action(&db, Action::PassPriority).unwrap();
+        }
+        assert_eq!(g.effective_stats(&db, attacker).0, 5);
+        assert!(g.permanent(attacker).unwrap().combat_damage_prevented);
+        g.apply_action(
+            &db,
+            Action::DeclareBlockers {
+                assignments: vec![(blocker, attacker)],
+            },
+        )
+        .unwrap();
+        assert!(g.permanent(attacker).is_none());
+        assert_eq!(g.permanent(blocker).unwrap().damage, 0);
+        assert_eq!(g.players[1].life, 20);
+        let stats = MatchStats::compute(&db, &g, PlayerId::P1, 12, ProgressionSnapshot::default());
+        assert_eq!(
+            (
+                stats.soldiers_blocked,
+                stats.soldiers_destroyed,
+                stats.soldiers_lost
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(stats.spells_cast, 1);
+        assert_eq!(stats.cards_played_by_type[&CardType::Spell], 1);
+    }
+
+    #[test]
+    fn responses_after_blocking_cannot_redeclare_or_unblock_an_attacker() {
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        let attacker = put_permanent(&mut g, &db, PlayerId::P0, "Sword Saint", false);
+        let blocker = put_permanent(&mut g, &db, PlayerId::P1, "Halfling Foot Soldiers", false);
+        for _ in 0..3 {
+            put_permanent(&mut g, &db, PlayerId::P0, "Green Plains", false);
+        }
+        g.players[0]
+            .hand
+            .push(db.get_by_name("Radiant Smite").unwrap().id.clone());
+        g.phase = Phase::BattleDeclareAttackers;
+        g.apply_action(&db, Action::AttackWithAll).unwrap();
+        g.apply_action(&db, Action::PassPriority).unwrap();
+        let block = Action::DeclareBlockers {
+            assignments: vec![(blocker, attacker)],
+        };
+        g.apply_action(&db, block.clone()).unwrap();
+        assert_eq!(g.priority_player, PlayerId::P0);
+        let reply = Action::CastSpell {
+            hand_index: 0,
+            chosen_x: 0,
+            mode: 0,
+            target: TargetChoice::Permanent(blocker),
+        };
+        assert!(g.legal_actions(&db).contains(&reply));
+        g.apply_action(&db, reply).unwrap();
+        assert!(g.permanent(blocker).is_none());
+        assert!(g.validate_action(&db, &block).is_err());
+        assert!(g.validate_action(&db, &Action::NoBlocks).is_err());
+        g.apply_action(&db, Action::PassPriority).unwrap();
+        assert_eq!(g.phase, Phase::SecondBuild);
+        assert_eq!(g.players[1].life, 20);
+    }
+
+    #[test]
+    fn multiple_blockers_share_damage_and_first_strike_does_not_unblock_twinblow() {
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        let attacker = put_permanent(&mut g, &db, PlayerId::P0, "Sword Saint", false);
+        g.permanent_mut(attacker).unwrap().base_attack = 5;
+        let b1 = put_permanent(&mut g, &db, PlayerId::P1, "Halfling Foot Soldiers", false);
+        let b2 = put_permanent(&mut g, &db, PlayerId::P1, "Orc Foot Soldiers", false);
+        g.phase = Phase::BattleDeclareAttackers;
+        g.apply_action(&db, Action::AttackWithAll).unwrap();
+        g.apply_action(
+            &db,
+            Action::DeclareBlockers {
+                assignments: vec![(b1, attacker), (b2, attacker)],
+            },
+        )
+        .unwrap();
+        assert!(g.permanent(b1).is_none());
+        assert!(g.permanent(b2).is_none());
+        assert_eq!(g.permanent(attacker).unwrap().damage, 0);
+        assert_eq!(g.players[1].life, 20);
+    }
+
+    #[test]
+    fn entering_wards_reject_wrong_targets_and_mode_highlights_cover_all_choices() {
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        let friendly = put_permanent(&mut g, &db, PlayerId::P0, "Orc Foot Soldiers", false);
+        let enemy = put_permanent(&mut g, &db, PlayerId::P1, "Orc Foot Soldiers", false);
+        for _ in 0..4 {
+            put_permanent(&mut g, &db, PlayerId::P0, "Sand Dunes", false);
+        }
+        g.players[0]
+            .hand
+            .push(db.get_by_name("Dungeon Prison").unwrap().id.clone());
+        let prior = g.clone();
+        assert_eq!(g.playable_hand_indices(&db, PlayerId::P0), vec![0]);
+        for target in [
+            TargetChoice::None,
+            TargetChoice::Permanent(friendly),
+            TargetChoice::Permanent(999),
+        ] {
+            assert!(matches!(
+                g.apply_action(
+                    &db,
+                    Action::PlayRelic {
+                        hand_index: 0,
+                        target
+                    }
+                ),
+                Err(RuleViolation::IllegalTarget(_))
+            ));
+            assert_eq!(g, prior);
+        }
+        g.apply_action(
+            &db,
+            Action::PlayRelic {
+                hand_index: 0,
+                target: TargetChoice::Permanent(enemy),
+            },
+        )
+        .unwrap();
+        assert!(g.permanent(enemy).is_none());
+
+        let mut g = setup_clean_game(&db);
+        let land = put_permanent(&mut g, &db, PlayerId::P1, "Flaming Plains", false);
+        for _ in 0..4 {
+            put_permanent(&mut g, &db, PlayerId::P0, "Sand Dunes", false);
+        }
+        g.players[0]
+            .hand
+            .push(db.get_by_name("Fissure").unwrap().id.clone());
+        assert_eq!(g.playable_hand_indices(&db, PlayerId::P0), vec![0]);
+        assert!(g
+            .valid_targets_for_hand_card(&db, PlayerId::P0, 0, 0)
+            .is_empty());
+        assert_eq!(
+            g.valid_targets_for_hand_card(&db, PlayerId::P0, 0, 1),
+            vec![TargetChoice::Permanent(land)]
+        );
+        assert!(g
+            .valid_targets_for_hand_card(&db, PlayerId::P0, 0, 2)
+            .is_empty());
+    }
+
+    #[test]
+    fn up_to_three_targets_includes_each_subset_and_returns_only_selected_soldiers() {
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        for _ in 0..6 {
+            put_permanent(&mut g, &db, PlayerId::P0, "Lands of Ice", false);
+        }
+        let friendly = put_permanent(&mut g, &db, PlayerId::P0, "War Hounds", false);
+        let a = put_permanent(&mut g, &db, PlayerId::P1, "Troll", false);
+        let b = put_permanent(&mut g, &db, PlayerId::P1, "Eagles", false);
+        let c = put_permanent(&mut g, &db, PlayerId::P1, "War Hounds", false);
+        let d = put_permanent(&mut g, &db, PlayerId::P1, "Orc Foot Soldiers", false);
+        g.players[0].hand.push(
+            db.get_by_name("Storm Within the Crystal")
+                .unwrap()
+                .id
+                .clone(),
+        );
+        let options = g.valid_targets_for_hand_card(&db, PlayerId::P0, 0, 0);
+        assert_eq!(options.len(), 1 + 4 + 6 + 4);
+        assert!(options.contains(&TargetChoice::TwoPermanents(b, d)));
+        let cast = |target| Action::CastSpell {
+            hand_index: 0,
+            chosen_x: 0,
+            mode: 0,
+            target,
+        };
+        assert!(g
+            .validate_action(&db, &cast(TargetChoice::ThreePermanents(a, b, b)))
+            .is_err());
+        assert!(g
+            .validate_action(&db, &cast(TargetChoice::ThreePermanents(a, b, friendly)))
+            .is_err());
+        let chosen = cast(TargetChoice::ThreePermanents(a, c, d));
+        assert!(g.legal_actions(&db).contains(&chosen));
+        g.apply_action(&db, chosen).unwrap();
+        assert!(g.permanent(b).is_some());
+        assert!(g.permanent(friendly).is_some());
+        assert!(g.permanent(a).is_none() && g.permanent(c).is_none() && g.permanent(d).is_none());
+        assert_eq!(g.players[1].hand.len(), 3);
+        assert_eq!(g.players[0].crystals, 2);
+    }
+
+    #[test]
+    fn friendly_keyword_auras_and_gear_triggers_apply_to_their_bearers() {
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        let attacker = put_permanent(
+            &mut g,
+            &db,
+            PlayerId::P0,
+            "Foxglove Faerie Enchanter",
+            false,
+        );
+        assert!(!g.has_keyword(&db, attacker, Keyword::Skyborne));
+        put_permanent(
+            &mut g,
+            &db,
+            PlayerId::P0,
+            "Queen of the Blossoming Court",
+            true,
+        );
+        assert!(g.has_keyword(&db, attacker, Keyword::Skyborne));
+        let blocked = put_permanent(&mut g, &db, PlayerId::P1, "Halfling Foot Soldiers", false);
+        assert!(g.validate_block_pair(&db, blocked, attacker).is_err());
+        let gear_id = put_permanent(&mut g, &db, PlayerId::P0, "Diamond Dawnblade", false);
+        put_permanent(&mut g, &db, PlayerId::P0, "Forest", false);
+        g.apply_action(
+            &db,
+            Action::EquipGear {
+                gear_id,
+                soldier_id: attacker,
+            },
+        )
+        .unwrap();
+        g.apply_action(&db, Action::PassPriority).unwrap();
+        g.apply_action(&db, Action::AttackWithAll).unwrap();
+        g.apply_action(&db, Action::NoBlocks).unwrap();
+        assert_eq!(g.players[0].crystals, 1);
+    }
+
+    #[test]
+    fn amplified_freeze_applies_to_both_selected_soldiers_for_one_ready_phase() {
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        for _ in 0..3 {
+            put_permanent(&mut g, &db, PlayerId::P0, "Lands of Ice", false);
+        }
+        let a = put_permanent(&mut g, &db, PlayerId::P1, "Troll", false);
+        let b = put_permanent(&mut g, &db, PlayerId::P1, "Eagles", false);
+        let c = put_permanent(&mut g, &db, PlayerId::P1, "War Hounds", false);
+        g.store_crystals(&db, PlayerId::P0, 1);
+        g.players[0]
+            .hand
+            .push(db.get_by_name("Freezing Resonance").unwrap().id.clone());
+        let cast = |target| Action::CastSpell {
+            hand_index: 0,
+            chosen_x: 0,
+            mode: 0,
+            target,
+        };
+        assert!(g
+            .validate_action(&db, &cast(TargetChoice::ThreePermanents(a, b, c)))
+            .is_err());
+        g.apply_action(&db, cast(TargetChoice::TwoPermanents(b, c)))
+            .unwrap();
+        g.apply_action(&db, Action::PassPriority).unwrap();
+        g.apply_action(&db, Action::PassPriority).unwrap();
+        assert_eq!(g.active_player, PlayerId::P1);
+        assert!(!g.permanent(a).unwrap().tapped);
+        for id in [b, c] {
+            let p = g.permanent(id).unwrap();
+            assert!(p.tapped && !p.skip_next_ready);
+        }
+    }
+
+    #[test]
     fn crystal_store_amplified_and_arena_ux_api_work() {
         use crate::ux::{PhaseStops, TurnTimerConfig, TurnTimerState, TurnTimerStatus};
 
@@ -743,6 +1119,15 @@ mod tests {
         let events = g.drain_events();
         assert!(!events.is_empty());
         assert!(g.drain_events().is_empty());
+        let stats = crate::stats::MatchStats::compute(
+            &db,
+            &g,
+            PlayerId::P0,
+            30,
+            crate::stats::ProgressionSnapshot::default(),
+        );
+        assert_eq!((stats.crystals_stored, stats.crystals_spent), (4, 1));
+        assert_eq!(stats.spells_cast, 1);
 
         // Smart auto-pass & full_control toggle
         let stops = PhaseStops {

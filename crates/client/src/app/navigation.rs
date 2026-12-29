@@ -47,7 +47,7 @@ pub(super) struct FocusNav {
     stick_since: Option<Instant>,
     stick_repeat: bool,
     pub inspecting: bool,
-    touch: Option<(u64, Vec2)>,
+    pub(super) touch: Option<(u64, Vec2)>,
     applied_scroll: HashMap<Entity, f32>,
 }
 
@@ -357,6 +357,8 @@ pub(super) fn handle(app: &mut GameAppState, input: SemanticUiAction, controls: 
                 app.nav.pending.push(UiAction::TutorialClose);
             } else if context(app).layer == 1 {
                 app.nav.pending.push(UiAction::PickerCancel);
+            } else if app.screen == AppScreen::MainMenu && app.show_settings {
+                app.nav.pending.push(UiAction::ToggleSettings);
             } else if app.screen == AppScreen::LanTrade {
                 app.nav.pending.push(UiAction::OpenLanLobby);
             } else if app.screen != AppScreen::MainMenu {

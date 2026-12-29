@@ -8,6 +8,7 @@ fn harness() -> App {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
         .init_asset::<Image>()
+        .init_resource::<theater::Art>()
         .init_resource::<ButtonInput<KeyCode>>()
         .add_event::<AppExit>()
         .insert_resource(state)
@@ -159,6 +160,25 @@ fn sync_guest(app: &mut App) {
     let wire = serde_json::to_string(&view).unwrap();
     a.lan.guest_view = Some(serde_json::from_str(&wire).unwrap());
     a.match_mode = MatchMode::LanGuest;
+}
+
+#[test]
+fn android_remote_and_gamepad_can_open_and_close_the_tutorial_without_gilrs() {
+    use bevy::input::keyboard::NativeKeyCode;
+    let android = |code| KeyCode::Unidentified(NativeKeyCode::Android(code));
+    let mut app = harness();
+    focus(&mut app, UiAction::OpenTutorial, false);
+    for (select, back) in [(23, 4), (96, 97)] {
+        key(&mut app, android(select));
+        assert!(st(&mut app).tutorial_open);
+        assert_eq!(st(&mut app).input_router.mode, InputMode::Gamepad);
+        key(&mut app, android(back));
+        assert!(!st(&mut app).tutorial_open);
+        assert_eq!(focused(&app), Some(key_of(&UiAction::OpenTutorial)));
+    }
+    assert_eq!(android_button(KeyCode::ArrowUp), None);
+    assert_eq!(android_button(android(24)), None); // Volume up
+    assert_eq!(android_button(android(100)), Some(FcgGamepadButton::North));
 }
 
 #[test]
@@ -487,6 +507,8 @@ fn finish_summary(app: &mut App) {
 #[test]
 fn controller_and_keyboard_activate_existing_screen_controls() {
     let mut app = harness();
+    focus(&mut app, UiAction::ToggleSettings, true);
+    pad(&mut app, GamepadButton::South);
     focus(&mut app, UiAction::AdjustMaster(-0.1), true);
     let before = app
         .world()
@@ -502,6 +524,9 @@ fn controller_and_keyboard_activate_existing_screen_controls() {
             < before
     );
 
+    if st(&mut app).show_settings {
+        key(&mut app, KeyCode::Escape);
+    }
     focus(&mut app, UiAction::OpenCollection, false);
     key(&mut app, KeyCode::Enter);
     assert_eq!(
@@ -609,4 +634,299 @@ fn trade_pagination_exposes_every_owned_card() {
         pad(&mut app, GamepadButton::South);
         assert!(app.world().resource::<GameAppState>().trade_page > page);
     }
+}
+
+fn lan_pair() -> (GameAppState, GameAppState) {
+    let mut host = GameAppState::new(DeviceFormFactor::DesktopWindow, 1280, 800);
+    let mut guest = GameAppState::new(DeviceFormFactor::DesktopWindow, 1280, 800);
+    for (player, seed) in [(&mut host, 711), (&mut guest, 712)] {
+        player.profile = PlayerProfile::new_fresh_install(&player.db, seed);
+        player.screen = AppScreen::LanLobby;
+        player.lan.discovery = None;
+    }
+    connect_players(&mut host, &mut guest);
+    assert_eq!(
+        guest.lan.peer_device_id.as_ref(),
+        Some(&host.profile.device_id)
+    );
+    assert_eq!(
+        host.lan.peer_device_id.as_ref(),
+        Some(&guest.profile.device_id)
+    );
+    assert_eq!(host.screen, AppScreen::LanLobby);
+    assert_eq!(guest.screen, AppScreen::LanLobby);
+    (host, guest)
+}
+
+fn connect_players(host: &mut GameAppState, guest: &mut GameAppState) {
+    let listener =
+        fcg_net::transport::LanHostListener::bind(0, host.lan.local_version.clone()).unwrap();
+    let port = listener.local_port;
+    host.lan.host_listener = Some(listener);
+    host.lan.is_host = true;
+    guest
+        .lan
+        .join_ip("127.0.0.1", port, &guest.profile)
+        .unwrap();
+    poll_until(host, |p| p.lan.handshake_ok);
+    poll_until(guest, |p| p.lan.handshake_ok);
+}
+
+fn poll_until(player: &mut GameAppState, ready: impl Fn(&GameAppState) -> bool) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    while !ready(player) {
+        player.poll_lan();
+        assert!(
+            Instant::now() < deadline,
+            "LAN timeout on {:?}: {} {}",
+            player.screen,
+            player.lan_ui.status_banner,
+            player.trade_ui.status_message
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn lan_duel_requires_acceptance_rejects_stale_actions_and_rewards_guest() {
+    let (mut host, mut guest) = lan_pair();
+    host.invite_or_join_duel();
+    poll_until(&mut guest, |p| p.lan.duel_invited);
+    assert!(host.match_state.is_none());
+    assert!(guest.lan.guest_view.is_none());
+    guest.invite_or_join_duel();
+    poll_until(&mut host, |p| p.screen == AppScreen::Match);
+    poll_until(&mut guest, |p| p.lan.guest_view.is_some());
+    let view = guest.lan.guest_view.as_ref().unwrap();
+    assert_eq!(
+        view.my_hand,
+        host.match_state.as_ref().unwrap().player(PlayerId::P1).hand
+    );
+    let seq = view.last_seq;
+    guest
+        .lan
+        .send(&NetMessage::SubmitAction {
+            expected_seq: seq + 1,
+            action: Action::Concede,
+        })
+        .unwrap();
+    host.dirty = false;
+    poll_until(&mut host, |p| p.dirty);
+    poll_until(&mut guest, |p| p.status_banner.contains("board changed"));
+    assert_eq!(host.match_state.as_ref().unwrap().log.len() as u64, seq);
+    assert!(host.match_state.as_ref().unwrap().result.is_none());
+
+    let state = host.match_state.as_mut().unwrap();
+    state.priority_player = PlayerId::P0;
+    apply_local_player_action(&mut host, Action::Concede);
+    poll_until(&mut guest, |p| p.screen == AppScreen::VictorySummary);
+    assert_eq!(host.screen, AppScreen::VictorySummary);
+    let stats = &guest.victory_state.as_ref().unwrap().stats;
+    assert_eq!(stats.outcome, MatchOutcome::Victory);
+    assert_eq!(stats.xp_earned, XpActivity::LocalMultiplayerWin.xp_amount());
+    assert_eq!(guest.profile.progress.total_xp, stats.xp_earned as u64);
+    assert!(guest.match_state.is_none());
+}
+
+#[test]
+fn lan_trade_simultaneous_confirm_and_replay_protection() {
+    let (mut host, mut guest) = lan_pair();
+    host.open_trade();
+    poll_until(&mut guest, |p| p.screen == AppScreen::LanTrade);
+    let id = host.trade_ui.trade_id.clone();
+    assert_eq!(guest.trade_ui.trade_id, id);
+    let host_serial = host.profile.collection.owned[0].serial.clone();
+    let guest_serial = guest.profile.collection.owned[0].serial.clone();
+    host.toggle_trade_offer(host_serial.clone());
+    guest.toggle_trade_offer(guest_serial.clone());
+    poll_until(&mut host, |p| !p.trade_ui.peer_offer_cards.is_empty());
+    poll_until(&mut guest, |p| !p.trade_ui.peer_offer_cards.is_empty());
+    host.lock_offer();
+    guest.lock_offer();
+    poll_until(&mut host, |p| p.trade_ui.peer_locked);
+    poll_until(&mut guest, |p| p.trade_ui.peer_locked);
+    host.confirm_trade();
+    guest.confirm_trade();
+    poll_until(&mut host, |p| p.screen == AppScreen::LanLobby);
+    poll_until(&mut guest, |p| p.screen == AppScreen::LanLobby);
+    for (player, received, sent) in [
+        (&host, &guest_serial, &host_serial),
+        (&guest, &host_serial, &guest_serial),
+    ] {
+        assert!(player
+            .profile
+            .collection
+            .owned
+            .iter()
+            .any(|c| &c.serial == received));
+        assert!(!player
+            .profile
+            .collection
+            .owned
+            .iter()
+            .any(|c| &c.serial == sent));
+        assert_eq!(player.profile.trade_ledger.entries.len(), 1);
+        assert_eq!(player.profile.trade_ledger.entries[0].trade_id, id);
+    }
+
+    host.open_trade();
+    poll_until(&mut guest, |p| p.screen == AppScreen::LanTrade);
+    host.lan
+        .send(&NetMessage::TradeCommit { trade_id: id })
+        .unwrap();
+    host.lock_offer();
+    poll_until(&mut guest, |p| p.trade_ui.peer_locked);
+    assert_eq!(guest.profile.trade_ledger.entries.len(), 1);
+    guest.toggle_trade_offer(host_serial);
+    poll_until(&mut host, |p| !p.trade_ui.my_locked);
+    assert!(!guest.trade_ui.peer_locked);
+    guest.abort_trade("Cancelled".into());
+    poll_until(&mut host, |p| p.screen == AppScreen::LanLobby);
+    assert_eq!(host.lan_ui.status_banner, "Cancelled");
+    assert_eq!(host.profile.trade_ledger.entries.len(), 1);
+}
+
+#[test]
+fn lan_trade_recovers_the_hosts_saved_decision_after_disconnect() {
+    for commit in [false, true] {
+        let (mut host, mut guest) = lan_pair();
+        host.open_trade();
+        poll_until(&mut guest, |p| p.screen == AppScreen::LanTrade);
+        let serial = guest.profile.collection.owned[0].serial.clone();
+        guest.toggle_trade_offer(serial.clone());
+        poll_until(&mut host, |p| !p.trade_ui.peer_offer_cards.is_empty());
+        host.lock_offer();
+        guest.lock_offer();
+        poll_until(&mut host, |p| p.trade_ui.peer_locked);
+        poll_until(&mut guest, |p| p.trade_ui.peer_locked);
+        guest.confirm_trade();
+        poll_until(&mut host, |p| p.trade_ui.peer_confirmed);
+        assert!(guest.profile.pending_lan_trade.is_some());
+        if commit {
+            host.confirm_trade();
+            assert_eq!(host.screen, AppScreen::LanLobby);
+        }
+        // Drop both sockets before the guest can read the decision. Reload the
+        // profiles and reconnect over a new socket, even with the roles reversed.
+        for player in [&mut host, &mut guest] {
+            player.leave_lan("Disconnected".into());
+            player.profile =
+                serde_json::from_slice(&serde_json::to_vec(&player.profile).unwrap()).unwrap();
+        }
+        guest.lan.is_host = true;
+        guest.lan.handshake_ok = true;
+        guest.open_trade();
+        assert!(guest
+            .lan_ui
+            .status_banner
+            .contains("previous trading partner"));
+        guest.lan.disconnect();
+        connect_players(&mut guest, &mut host);
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while guest.profile.pending_lan_trade.is_some() {
+            host.poll_lan();
+            guest.poll_lan();
+            assert!(Instant::now() < deadline, "Trade did not recover");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            guest
+                .profile
+                .collection
+                .owned
+                .iter()
+                .any(|c| c.serial == serial),
+            !commit
+        );
+        assert_eq!(
+            host.profile
+                .collection
+                .owned
+                .iter()
+                .any(|c| c.serial == serial),
+            commit
+        );
+        assert_eq!(
+            guest.profile.trade_ledger.entries.len(),
+            usize::from(commit)
+        );
+    }
+}
+
+#[test]
+fn invalid_deck_opens_the_builder_instead_of_lending_cards() {
+    let mut app = harness();
+    let mut a = st(&mut app);
+    a.profile.active_deck.pop();
+    a.start_ai_match(MatchMode::QuickAi(Difficulty::Easy), None);
+    assert_eq!(a.screen, AppScreen::CollectionDeckBuilder);
+    assert!(a.match_state.is_none());
+    assert_eq!(a.profile.active_deck.len(), 39);
+}
+
+#[test]
+fn conceding_before_round_three_does_not_farm_xp_or_booster_time() {
+    for priority in [PlayerId::P0, PlayerId::P1] {
+        let mut app = harness();
+        start(&mut app, priority);
+        let mut a = st(&mut app);
+        a.profile.play_timer.current_match_secs = 1800;
+        apply_local_player_action(&mut a, Action::Concede);
+        assert_eq!(a.screen, AppScreen::VictorySummary);
+        assert_eq!(
+            a.victory_state.as_ref().unwrap().stats.outcome,
+            MatchOutcome::Defeat
+        );
+        assert_eq!(a.profile.progress.total_xp, 0);
+        assert_eq!(a.profile.total_pending_boosters(), 0);
+        assert_eq!(a.profile.play_timer.current_match_secs, 0);
+    }
+}
+
+#[test]
+fn campaign_decks_and_quest_claims_are_applied_once() {
+    let mut app = harness();
+    let mut a = st(&mut app);
+    a.start_ai_match(
+        MatchMode::CampaignBattle {
+            chapter: 0,
+            battle: 0,
+            is_boss: false,
+            difficulty: Difficulty::Easy,
+        },
+        None,
+    );
+    let mut expected = fcg_ai::build_campaign_opponent_deck(&a.db, 0, false);
+    let state = a.match_state.as_mut().unwrap();
+    let p = state.player(PlayerId::P1);
+    let mut actual = [p.hand.clone(), p.deck.clone()].concat();
+    expected.sort();
+    actual.sort();
+    assert_eq!(actual, expected);
+    state.result = Some(fcg_core::state::GameResult::Winner(PlayerId::P0));
+    a.profile.quests.refresh();
+    a.profile.quests.active = vec![(crate::quests::Goal::Victory, 0)];
+    a.finish_match(false);
+    a.finish_match(false);
+    assert_eq!(a.victory_state.as_ref().unwrap().stats.xp_earned, 150);
+    assert_eq!(a.profile.quests.pending_xp, 50);
+    a.claim_quests();
+    a.claim_quests();
+    assert_eq!(a.profile.progress.total_xp, 200);
+    assert_eq!(a.profile.progress.level, 2);
+    assert_eq!(a.profile.starter_decks.len(), 2);
+}
+
+#[test]
+fn opponent_draw_does_not_expose_private_card_names() {
+    let mut app = harness();
+    let mut a = st(&mut app);
+    cinematics::enqueue(
+        &mut a,
+        &GameEvent::CardDrawn {
+            player: PlayerId::P1,
+            card_id: "0001".into(),
+        },
+    );
+    assert_eq!(a.cinema.last_face(), None);
 }
