@@ -162,6 +162,25 @@ fn sync_guest(app: &mut App) {
 }
 
 #[test]
+fn android_remote_and_gamepad_can_open_and_close_the_tutorial_without_gilrs() {
+    use bevy::input::keyboard::NativeKeyCode;
+    let android = |code| KeyCode::Unidentified(NativeKeyCode::Android(code));
+    let mut app = harness();
+    focus(&mut app, UiAction::OpenTutorial, false);
+    for (select, back) in [(23, 4), (96, 97)] {
+        key(&mut app, android(select));
+        assert!(st(&mut app).tutorial_open);
+        assert_eq!(st(&mut app).input_router.mode, InputMode::Gamepad);
+        key(&mut app, android(back));
+        assert!(!st(&mut app).tutorial_open);
+        assert_eq!(focused(&app), Some(key_of(&UiAction::OpenTutorial)));
+    }
+    assert_eq!(android_button(KeyCode::ArrowUp), None);
+    assert_eq!(android_button(android(24)), None); // Volume up
+    assert_eq!(android_button(android(100)), Some(FcgGamepadButton::North));
+}
+
+#[test]
 fn how_to_play_is_reachable_with_keyboard_and_controller() {
     for gamepad in [false, true] {
         let mut app = harness();

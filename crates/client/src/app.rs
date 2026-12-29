@@ -687,6 +687,29 @@ fn handle_text_input_for_lan_ip(
     }
 }
 
+// winit 0.30 maps Android D-pad directions to arrows. For unmapped buttons
+// it preserves the Android key code from android/keycodes.h, not the scan code.
+fn android_button(key: KeyCode) -> Option<FcgGamepadButton> {
+    use bevy::input::keyboard::NativeKeyCode;
+    let KeyCode::Unidentified(NativeKeyCode::Android(code)) = key else {
+        return None;
+    };
+    Some(match code {
+        23 | 96 => FcgGamepadButton::South, // DPAD_CENTER or BUTTON_A
+        4 | 97 => FcgGamepadButton::East,   // BACK or BUTTON_B
+        99 => FcgGamepadButton::West,
+        100 => FcgGamepadButton::North,
+        102 => FcgGamepadButton::LeftBumper,
+        103 => FcgGamepadButton::RightBumper,
+        104 => FcgGamepadButton::LeftTrigger,
+        105 => FcgGamepadButton::RightTrigger,
+        107 => FcgGamepadButton::RightStickPress,
+        108 => FcgGamepadButton::Start,
+        109 => FcgGamepadButton::SelectView,
+        _ => return None,
+    })
+}
+
 fn handle_keyboard_and_gamepad_input(
     keys: Res<ButtonInput<KeyCode>>,
     gamepads: Query<&Gamepad>,
@@ -812,7 +835,17 @@ fn handle_keyboard_and_gamepad_input(
         app.dirty = true;
     }
 
-    // Xbox / Android Gamepad & TV Remote (via Bevy gilrs)
+    // Android TV remotes and controllers arrive via winit. gilrs has no Android backend.
+    for button in keys.get_just_pressed().copied().filter_map(android_button) {
+        if let Some(action) = app
+            .input_router
+            .handle_gamepad(RawGamepadEvent::ButtonPressed(button))
+        {
+            actions.push(action);
+        }
+    }
+
+    // Gamepads exposed by Bevy gilrs.
     for gp in &gamepads {
         let checks = [
             (GamepadButton::DPadUp, FcgGamepadButton::DpadUp),
