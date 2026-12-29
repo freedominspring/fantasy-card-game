@@ -1,6 +1,6 @@
 //! The duel table is one projected view for local play, host and guest. Motion
 //! is keyed by card slot or permanent ID and survives UI tree reconstruction.
-use super::theater::Art;
+use super::theater::{Art, ShadowStyle};
 use super::*;
 use bevy::ui::{FocusPolicy, UiSystem};
 use fcg_core::state::{Permanent, Phase};
@@ -207,7 +207,7 @@ fn animate_cards(
         &mut Node,
         &mut Transform,
         &mut ZIndex,
-        &mut BoxShadow,
+        &mut ShadowStyle,
         Option<&Interaction>,
         Has<navigation::FocusHighlight>,
     )>,
@@ -281,8 +281,8 @@ fn animate_cards(
             } else {
                 (3.4 * age + pose.order as f32 * 0.2).sin()
             };
-            shadow.color = color.with_alpha(0.48 + 0.15 * pulse);
-            shadow.blur_radius = Val::Px(12. + 3. * pulse + 6. * frame.lift);
+            shadow.0.color = color.with_alpha(0.48 + 0.15 * pulse);
+            shadow.0.blur_radius = Val::Px(12. + 3. * pulse + 6. * frame.lift);
         }
         node.left = Val::Px(at.x);
         node.top = Val::Px(at.y);
@@ -342,14 +342,14 @@ fn caption(
     ));
 }
 
-fn shadow() -> BoxShadow {
-    BoxShadow {
+fn shadow() -> ShadowStyle {
+    ShadowStyle(BoxShadow {
         color: Color::srgba(0., 0., 0., 0.6),
         x_offset: Val::ZERO,
         y_offset: Val::Px(3.),
         spread_radius: Val::Px(1.),
         blur_radius: Val::Px(8.),
-    }
+    })
 }
 
 fn picture(b: &mut ChildBuilder, h: &Handle<Image>, w: f32, tall: f32, tint: Color) {

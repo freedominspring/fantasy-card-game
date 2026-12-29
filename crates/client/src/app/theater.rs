@@ -3,7 +3,7 @@
 use super::*;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
-use bevy::ui::{FocusPolicy, UiSystem};
+use bevy::ui::{CalculatedClip, FocusPolicy, UiSystem};
 
 #[derive(Resource, Default)]
 pub(super) struct Art {
@@ -22,10 +22,43 @@ const SEA: Color = Color::srgb(0.58, 0.89, 0.85);
 const INK: Color = Color::srgb(0.042, 0.092, 0.134);
 
 pub(super) fn install(app: &mut App) {
+    app.add_systems(Last, sync_visible_shadows);
     app.add_systems(Startup, load).add_systems(
         PostUpdate,
         (lighting, style_labels, interact).before(UiSystem::Layout),
     );
+}
+
+// Bevy UI 0.15.3 retries the same item forever when prepare_shadows
+// encounters a fully clipped shadow. Keep the desired style separate from
+// the render component so scrolling back restores the current animation.
+#[derive(Component)]
+#[require(BoxShadow)]
+pub(super) struct ShadowStyle(pub(super) BoxShadow);
+
+// Last runs after layout, transform propagation and clip updates, before
+// render extraction. Bevy skips transparent shadows during extraction.
+fn sync_visible_shadows(
+    mut nodes: Query<(
+        &ShadowStyle,
+        &GlobalTransform,
+        Option<&CalculatedClip>,
+        &mut BoxShadow,
+    )>,
+) {
+    for (style, transform, clip, mut rendered) in &mut nodes {
+        let mut shadow = style.0;
+        let center = transform.translation().truncate();
+        let axes = transform.affine().matrix3;
+        let visible = clip.is_none_or(|bounds| {
+            let rect = bounds.clip;
+            rect.width() > 0. && rect.height() > 0. && rect.contains(center)
+        });
+        if !visible || axes.x_axis.x <= 0. || axes.y_axis.y <= 0. {
+            shadow.color = Color::NONE;
+        }
+        rendered.set_if_neq(shadow);
+    }
 }
 
 fn load(
@@ -398,13 +431,13 @@ fn choice(
             Color::srgb(0.57, 0.48, 0.32)
         }),
         BorderRadius::all(Val::Px(5.)),
-        BoxShadow {
+        ShadowStyle(BoxShadow {
             color: Color::srgba(0.01, 0.02, 0.03, 0.64),
             x_offset: Val::ZERO,
             y_offset: Val::Px(4.),
             blur_radius: Val::Px(9.),
             ..default()
-        },
+        }),
     ))
     .with_children(|button| {
         let size = if short {
@@ -660,5 +693,57 @@ mod tests {
             assert!(x <= 0. && y <= 0. && x + sw >= w && y + sh >= h);
             assert_eq!(bounds(w, h, true), (0., 0., w, h));
         }
+    }
+
+    #[test]
+    fn scrolling_and_rotating_a_crowded_board_suppresses_clipped_shadows() {
+        let mut game = App::new();
+        game.add_systems(Last, sync_visible_shadows);
+        let card = game
+            .world_mut()
+            .spawn((
+                GlobalTransform::from_translation(Vec3::new(170., 840., 0.)),
+                ShadowStyle(BoxShadow {
+                    color: SEA,
+                    ..default()
+                }),
+                CalculatedClip {
+                    clip: Rect::new(0., 0., 360., 680.),
+                },
+            ))
+            .id();
+        let color = |game: &App| game.world().get::<BoxShadow>(card).unwrap().color;
+        game.update();
+        assert_eq!(color(&game), Color::NONE);
+        // The glow can change while offscreen. Scrolling must restore it.
+        game.world_mut()
+            .get_mut::<ShadowStyle>(card)
+            .unwrap()
+            .0
+            .color = GOLD;
+        game.world_mut()
+            .entity_mut(card)
+            .insert(GlobalTransform::from_translation(Vec3::new(170., 500., 0.)));
+        game.update();
+        assert_eq!(color(&game), GOLD);
+        game.world_mut().entity_mut(card).insert(CalculatedClip {
+            clip: Rect::new(0., 0., 800., 270.),
+        });
+        game.update();
+        assert_eq!(color(&game), Color::NONE);
+        game.world_mut().entity_mut(card).remove::<CalculatedClip>();
+        game.update();
+        assert_eq!(color(&game), GOLD);
+        game.world_mut().entity_mut(card).insert(CalculatedClip {
+            clip: Rect::new(170., 500., 170., 500.),
+        });
+        game.update();
+        assert_eq!(color(&game), Color::NONE);
+        game.world_mut()
+            .entity_mut(card)
+            .remove::<CalculatedClip>()
+            .insert(GlobalTransform::from_scale(Vec3::ZERO));
+        game.update();
+        assert_eq!(color(&game), Color::NONE);
     }
 }
