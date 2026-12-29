@@ -24,7 +24,9 @@ Batch input in `art/sheets/` supports four columns in reading order. Name a shee
 
 ## Build a pre-release
 
-Install MinGW-w64, NSIS 3.09 or later, zip, Java 17, Python 3, Node 20 or later, Liberation Serif, Android SDK platform 34, Build Tools 34.0.0, NDK 27.2.12479018 and both Rust targets. Export `ANDROID_HOME` and `ANDROID_NDK_HOME`. Use a Linux x64 machine. The build script generates a local debug key if one does not exist in the output directory. Keep that key private and outside the repository. A test APK signed by a different key cannot update an existing installation. Use another device or Android profile for testing if an upgrade is rejected. Removing the old app can erase its saves.
+Published packages use the native Windows MSVC client. Build on Windows with `cargo build --locked --release --target x86_64-pc-windows-msvc -p fcg-client --features gui --bin fantasy-card-game`. Run the executable with `--smoke-test` and transfer it unchanged to the packaging machine. Set `WINDOWS_EXE` to its full path there. GitHub Actions automates this and checks the installed executable against the original hash. The local MinGW fallback is for development. Passing a Wine test does not guarantee that a cross-compiled executable starts on Windows.
+
+Install MinGW-w64 (only for the local fallback), NSIS 3.09 or later, zip, Java 17, Python 3, Node 20 or later, Liberation Serif, Android SDK platform 34, Build Tools 34.0.0, NDK 27.2.12479018 and both Rust targets. Export `ANDROID_HOME` and `ANDROID_NDK_HOME`. Use a Linux x64 machine. The build script generates a local debug key if one does not exist in the output directory. Keep that key private and outside the repository. A test APK signed by a different key cannot update an existing installation. Use another device or Android profile for testing if an upgrade is rejected. Removing the old app can erase its saves.
 
 ```sh
 rustup target add x86_64-pc-windows-gnu aarch64-linux-android

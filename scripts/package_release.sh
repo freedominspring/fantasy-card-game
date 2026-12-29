@@ -43,11 +43,17 @@ mkdir -p "$WIN_STAGE/data" "$WIN_STAGE/assets/cards" "$APK_STAGE/lib/arm64-v8a"
 cp "$ART_SRC_DIR"/*.webp "$WIN_STAGE/assets/cards/"
 (cd "$WIN_STAGE" && zip -q -0 -r "$STAGE/$PREFIX-cards.zip" assets)
 
-echo "Building Windows x64"
-cargo build --locked -p fcg-client --features gui --release --target x86_64-pc-windows-gnu \
-    --target-dir "$WIN_TARGET" --bin fantasy-card-game
-cp "$WIN_TARGET/x86_64-pc-windows-gnu/release/fantasy-card-game.exe" "$WIN_STAGE/"
-x86_64-w64-mingw32-strip "$WIN_STAGE/fantasy-card-game.exe"
+if [[ -n "${WINDOWS_EXE:-}" ]]; then
+    # Keep the tested MSVC executable byte-for-byte intact.
+    test -s "$WINDOWS_EXE"
+    cp "$WINDOWS_EXE" "$WIN_STAGE/fantasy-card-game.exe"
+else
+    echo "Building Windows x64"
+    cargo build --locked -p fcg-client --features gui --release --target x86_64-pc-windows-gnu \
+        --target-dir "$WIN_TARGET" --bin fantasy-card-game
+    cp "$WIN_TARGET/x86_64-pc-windows-gnu/release/fantasy-card-game.exe" "$WIN_STAGE/"
+    x86_64-w64-mingw32-strip "$WIN_STAGE/fantasy-card-game.exe"
+fi
 cp LICENSE crates/client/ui/OFL-*.txt "$WIN_STAGE/"
 mkdir -p "$APK_STAGE/licenses"
 cp LICENSE crates/client/ui/OFL-*.txt "$APK_STAGE/licenses/"
