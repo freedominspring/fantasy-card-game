@@ -495,11 +495,12 @@ fn settings(col: &mut ChildBuilder, app: &GameAppState, art: &Art) {
 }
 
 pub(super) fn menu(root: &mut ChildBuilder, app: &GameAppState, art: &Art) {
-    let (w, h) = app.viewport;
-    let short = h < 590.;
+    let bounds = app.ui_bounds();
+    let (w, h) = (bounds.width(), bounds.height());
+    let short = h < 566.;
     let portrait = h > w || w < 630.;
     let sidebar = if portrait {
-        (w - 40.).min(430.)
+        (w - 16.).min(430.)
     } else {
         (w * 0.40).clamp(340., 456.)
     };

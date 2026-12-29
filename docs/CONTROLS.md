@@ -15,7 +15,7 @@ All three input modes route through `crates/client/src/input.rs` (`InputRouter`)
 | `Inspect` card | Long-press card | `[Y]` (North) or Right Stick tilt/press | Right-click |
 | `PlayCard` | Drag card from hand onto board | `[A]` on focused hand card | Drag card or click playable card |
 | `Target` | Tap valid highlighted target | Move focus to target + `[A]` | Left-click highlighted target |
-| `PassPriority` | Tap Pass / Resolve button | `[X]` (West) | `Space` |
+| `PassPriority` | Tap Pass, or Discard to choose a required discard | `[X]` (West) | `Space` |
 | `AttackAll` | Tap "Attack All" button | Action Bar focus or remapped shortcut | `A` |
 | `NoBlocks` | Tap "No Blocks" button | Action Bar focus or remapped shortcut | `N` |
 | `ToggleFullControl` | Tap Full Control badge | `[VIEW]` (Select) | `F` |
@@ -39,3 +39,12 @@ Every screen renders all interactive controls with a UiAction. Left/Right (D-pad
 - **Scroll:** LT/RT, Page Up/Page Down, mouse wheel, or touch drag.
 - **Match shortcuts:** Space/X pass priority, T attacks with all, N declares no blocks, F toggles Auto-Pass, L opens All Legal Moves, and 1–9 select hand slots. Start moves focus to the Main Menu button.
 - Tutorials and target pickers keep focus inside the open overlay.
+
+
+## Android match controls
+
+Pass stays centred while you scroll the battlefield. The bar moves inside the available screen when Android changes its navigation area or the device rotates. When a discard is required, tap **Discard** and choose a card.
+
+On a phone, **Back** closes an inspection, tutorial or picker first. During play it focuses **Menu** and keeps the match connected. Tap **Menu** or confirm that selection to leave.
+
+An attack highlights its source card and shows its name. A hit travels to the life badge and shows damage after prevention. Open **Moves** to review the last hits, including with reduced motion enabled. The results screen also keeps the recap.

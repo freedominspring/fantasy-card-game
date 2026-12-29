@@ -4,7 +4,8 @@
 use super::{board::Anchor, theater::Art, *};
 use crate::anim::{event_to_animation, AnimationKind as Kind};
 use bevy::ui::FocusPolicy;
-use fcg_core::state::{Phase, TimeOfDay};
+use fcg_core::state::{Phase, PlayerHit, TimeOfDay};
+use std::collections::VecDeque;
 use std::{
     f32::consts::{PI, TAU},
     sync::Arc,
@@ -28,6 +29,7 @@ struct Cue {
     from: Spot,
     to: Spot,
     face: Option<String>,
+    damage: Option<u32>,
     text: String,
     tint: Color,
     duration: f32,
@@ -45,6 +47,9 @@ const MAX_PARTS: usize = 240;
 #[derive(Default)]
 pub(super) struct Timeline {
     pending: Vec<Cue>,
+    // Read one source at a time, even when damage resolves simultaneously.
+    combat: VecDeque<Cue>,
+    combat_delay: f32,
     // A disappearing permanent must still resolve to its previous position.
     previous: HashMap<Spot, Vec2>,
     lock: f32,
@@ -66,13 +71,21 @@ impl Timeline {
     }
 
     fn push(&mut self, mut cue: Cue) {
+        if cue.kind == Kind::CombatLunge {
+            if self.combat.len() < MAX_PENDING {
+                self.combat.push_back(cue);
+            }
+            // Let automation pause for the reveal, with a ceiling on large armies.
+            let duration = self.combat.iter().map(|c| c.duration).sum::<f32>();
+            self.lock = self.lock.max((self.combat_delay + duration).min(3.2));
+            return;
+        }
         // Salvos overlap, but never indefinitely queue behind an earlier turn.
         let lane = self.pending.iter().filter(|c| c.kind == cue.kind).count();
         cue.delay += 0.055 * lane.min(6) as f32;
         if matches!(
             cue.kind,
-            Kind::CombatLunge
-                | Kind::CastArc
+            Kind::CastArc
                 | Kind::DrawFlip
                 | Kind::SummonBurst
                 | Kind::ShatterFade
@@ -107,6 +120,7 @@ fn cue(kind: Kind, from: Spot, to: Spot, tint: Color, duration: f32) -> Cue {
         tint,
         duration,
         face: None,
+        damage: None,
         text: String::new(),
         delay: 0.,
     }
@@ -315,25 +329,32 @@ pub(super) fn enqueue(app: &mut GameAppState, ev: &GameEvent) {
             blockers,
         } => {
             // Blocker assignments are (defender id, attacker id).
-            let units = app
-                .match_state
-                .as_ref()
-                .map(|s| s.permanents.as_slice())
-                .or_else(|| app.lan.guest_view.as_ref().map(|v| v.permanents.as_slice()))
-                .unwrap_or_default();
+            let units = if app.match_mode == MatchMode::LanGuest {
+                app.lan.guest_view.as_ref().map(|v| v.permanents.as_slice())
+            } else {
+                app.match_state.as_ref().map(|s| s.permanents.as_slice())
+            }
+            .unwrap_or_default();
             let mut lunge = |id, target: Option<u64>| {
                 let Some(p) = units.iter().find(|p| p.id == id) else {
                     return;
                 };
-                let to = target.map(Unit).unwrap_or(Life(p.controller.opponent()));
+                // A declaration threatens the centre line. Only a resolved hit
+                // travels all the way to a player's life badge.
                 let mut shot = cue(
                     Kind::CombatLunge,
                     Unit(id),
-                    to,
-                    if target.is_some() { BLUE } else { FIRE },
-                    0.61,
+                    target.map(Unit).unwrap_or(Middle),
+                    if target.is_some() { BLUE } else { GOLD },
+                    1.04,
                 );
                 shot.face = (!p.card_id.is_empty()).then(|| p.card_id.clone());
+                let role = if target.is_some() {
+                    "BLOCKING"
+                } else {
+                    "ATTACKING"
+                };
+                shot.text = format!("{role}  •  {}", p.name);
                 app.cinema.push(shot);
             };
             if blockers.is_empty() {
@@ -357,14 +378,52 @@ pub(super) fn enqueue(app: &mut GameAppState, ev: &GameEvent) {
     app.cinema.push(c);
 }
 
+/// One public source per real hit. A persistent recap is available in Moves
+/// and on the results screen, including when motion is reduced or a hit is lethal.
+pub(super) fn player_hits(app: &mut GameAppState, hits: &[PlayerHit]) {
+    if hits.is_empty() {
+        return;
+    }
+    let me = app.local_actor();
+    let mut report = Vec::new();
+    // Retire queued previews once we know the result, preserving earlier hits.
+    app.cinema.combat.retain(|c| matches!(c.to, Spot::Life(_)));
+    for hit in hits {
+        let recipient = if hit.defender == me { "you" } else { "rival" };
+        let label = format!("{} hit {recipient} for {}", hit.name, hit.amount);
+        report.push(label.clone());
+        if app.reduced_motion {
+            continue;
+        }
+        let tint = if hit.defender == me { FIRE } else { MINT };
+        let mut shot = cue(
+            Kind::CombatLunge,
+            Spot::Unit(hit.source),
+            Spot::Life(hit.defender),
+            tint,
+            1.65,
+        );
+        shot.damage = Some(hit.amount);
+        shot.face = (!hit.card_id.is_empty()).then(|| hit.card_id.clone());
+        shot.text = label;
+        app.cinema.push(shot);
+    }
+    app.status_banner = if report.len() == 1 {
+        report[0].clone()
+    } else {
+        format!("{} hits • Details in Moves", report.len())
+    };
+    app.combat_report = report.join("  /  ");
+}
+
 // A guest gets public snapshots only; synthesize effects from visible changes
-// without extending the protocol or ever requesting the peer's hand.
+// without requesting the peer's hand or private history.
 pub(super) fn guest_update(app: &mut GameAppState, view: &fcg_net::PlayerView) {
     use GameEvent::*;
     let Some(old) = &app.lan.guest_view else {
         return;
     };
-    if app.reduced_motion || old.last_seq == view.last_seq {
+    if old.last_seq == view.last_seq {
         return;
     }
     let mut events = Vec::new();
@@ -374,9 +433,21 @@ pub(super) fn guest_update(app: &mut GameAppState, view: &fcg_net::PlayerView) {
         (me.opponent(), old.opp_life, view.opp_life),
     ] {
         if after != before {
+            // A guest sees aggregate life changes. Use the authoritative
+            // breakdown instead of guessing damage from printed attack.
+            let damage: i64 = view
+                .player_hits
+                .iter()
+                .filter(|hit| hit.defender == player)
+                .map(|hit| i64::from(hit.amount))
+                .sum();
+            let delta = i64::from(after) - i64::from(before) + damage;
+            if delta == 0 {
+                continue;
+            }
             events.push(LifeChanged {
                 player,
-                delta: after - before,
+                delta: delta.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 new_life: after,
             });
         }
@@ -444,7 +515,7 @@ pub(super) fn guest_update(app: &mut GameAppState, view: &fcg_net::PlayerView) {
                 events.push(DamageDealt {
                     target_permanent: Some(id),
                     target_player: None,
-                    amount: (p.damage - prev.damage) as u32,
+                    amount: p.damage.abs_diff(prev.damage),
                     is_combat: !old.combat.attackers.is_empty(),
                 });
             }
@@ -481,6 +552,7 @@ pub(super) fn guest_update(app: &mut GameAppState, view: &fcg_net::PlayerView) {
     for event in events {
         enqueue(app, &event);
     }
+    player_hits(app, &view.player_hits);
 }
 
 pub(super) fn install(app: &mut App) {
@@ -510,6 +582,7 @@ enum Part {
     Arc(u8),
     Face,
     Halo,
+    Source,
     Spark(u8),
     Text,
     Plaque,
@@ -610,7 +683,20 @@ fn score(
     }
 
     let mut budget = MAX_PARTS.saturating_sub(active.iter().len());
-    for cue in std::mem::take(&mut app.cinema.pending) {
+    let mut pending = std::mem::take(&mut app.cinema.pending);
+    if app.cinema.combat_delay <= 0. && budget >= 28 {
+        if let Some(attack) = app.cinema.combat.pop_front() {
+            app.cinema.combat_delay = attack.duration;
+            if let Some(amount) = attack.damage {
+                let mut number = cue(Kind::LifePulse, attack.to, attack.to, FIRE, 0.74);
+                number.delay = attack.duration * contact(attack.kind) - 0.06;
+                number.text = format!("-{amount}");
+                pending.insert(0, number);
+            }
+            pending.insert(0, attack);
+        }
+    }
+    for cue in pending {
         if budget == 0 {
             break;
         }
@@ -643,7 +729,7 @@ fn score(
                 Part::Plaque => 47,
                 Part::Spark(_) => 46,
                 Part::Face => 45,
-                Part::Halo => 44,
+                Part::Halo | Part::Source => 44,
                 _ => 43,
             };
             let mut actor = commands.spawn((
@@ -667,14 +753,15 @@ fn score(
                 Part::Aura | Part::Arc(_) | Part::Sweep => {
                     actor.insert(ImageNode::new(art.glow.clone()));
                 }
-                Part::Halo => {
+                Part::Halo | Part::Source => {
                     actor.insert((BorderRadius::MAX, BorderColor(c.tint)));
                 }
                 Part::Text => {
                     actor.insert((
                         Text::new(c.text.clone()),
-                        TextLayout::new_with_justify(JustifyText::Center).with_no_wrap(),
+                        TextLayout::new_with_justify(JustifyText::Center),
                         TextFont {
+                            font: art.body.clone(),
                             font_size: 22.,
                             ..default()
                         },
@@ -698,11 +785,18 @@ fn score(
             emit(Part::Text);
             emit(Part::Plaque);
         }
+        if c.kind == LifePulse && c.delay > 0. && c.from == c.to {
+            // The combat lunge already supplies the impact flash and sparks.
+            continue;
+        }
         if c.kind == DayNightShift {
             emit(Part::Sweep);
             continue;
         }
-        if has_face(c.kind) {
+        if c.kind == CombatLunge {
+            emit(Part::Source);
+        }
+        if has_face(c.kind) && (c.kind != CombatLunge || c.face.is_some()) {
             emit(Part::Face);
         }
         emit(Part::Aura);
@@ -760,7 +854,7 @@ fn smooth(t: f32) -> f32 {
 fn contact(kind: Kind) -> f32 {
     use Kind::*;
     match kind {
-        CombatLunge => 0.46,
+        CombatLunge => 0.68,
         ShatterFade | CounterFizzle => 0.31,
         ImpactShake => 0.22,
         EquipSnap | SummonBurst | LandDrop => 0.57,
@@ -774,10 +868,11 @@ fn trajectory(kind: Kind, a: Vec2, b: Vec2, t: f32, w: f32) -> Vec2 {
     let hit = contact(kind);
     match kind {
         Kind::CombatLunge => {
-            let f = if t < 0.19 {
-                -0.14 * smooth(t / 0.19)
+            // Lift the face, hold it long enough to identify it, then strike.
+            let f = if t < 0.44 {
+                0.18 * smooth(t / 0.25)
             } else if t < hit {
-                -0.14 + 1.14 * ((t - 0.19) / (hit - 0.19)).powi(2)
+                0.18 + 0.82 * ((t - 0.44) / (hit - 0.44)).powi(2)
             } else {
                 1. - smooth((t - hit) / (1. - hit))
             };
@@ -815,6 +910,7 @@ fn animate(
     mut actors: Query<ActorQuery>,
 ) {
     let dt = time.delta_secs();
+    app.cinema.combat_delay = (app.cinema.combat_delay - dt).max(0.);
     if app.cinema.lock > 0. {
         app.cinema.lock = (app.cinema.lock - dt).max(0.);
     }
@@ -835,6 +931,11 @@ fn animate(
         }
         let t = moving.age / c.duration;
         let kind = c.kind;
+        if kind == Kind::PhaseTick && app.cinema.combat_delay > 0. {
+            // The central phase strip stays visible behind the attack.
+            *visibility = Visibility::Hidden;
+            continue;
+        }
         let locate =
             |spot, initial| app.cinema.previous.get(&spot).copied().unwrap_or(initial) * view;
         let a = locate(c.from, shot.start);
@@ -866,8 +967,11 @@ fn animate(
                         angle = 0.3 * (1. - flight);
                     }
                     CombatLunge => {
-                        scale = 0.67 + 0.19 * (PI * t).sin();
-                        angle = (b.x - a.x).signum() * (t * TAU).sin() * 0.14;
+                        scale = 0.62 + 0.77 * smooth(t / 0.2) * (1. - smooth((t - 0.45) / 0.25));
+                        angle = (b.x - a.x).signum() * (t * TAU).sin() * 0.07;
+                        let half = Vec2::new(w * 0.52, w * 0.72) * scale;
+                        position =
+                            position.clamp(half.min(view * 0.5), (view - half).max(view * 0.5));
                         position += Vec2::X * (progress * 38.).sin() * 5. * (1. - progress);
                     }
                     SummonBurst | LandDrop => {
@@ -933,6 +1037,15 @@ fn animate(
                     image.color = color.with_alpha(opacity);
                 }
             }
+            Part::Source => {
+                position = a;
+                size = Vec2::splat(w * (1.06 + 0.13 * (t * TAU * 2.).sin()));
+                opacity *= 1. - smooth((t - 0.46) / 0.21);
+                node.border = UiRect::all(Val::Px(3.));
+                if let Some(mut border) = border {
+                    border.0 = color.with_alpha(opacity);
+                }
+            }
             Part::Halo => {
                 position = impact;
                 let p = 1. - (1. - progress).powi(3);
@@ -960,7 +1073,12 @@ fn animate(
             Part::Text | Part::Plaque => {
                 let banner = matches!(kind, TurnBanner | PhaseTick);
                 let is_hit = matches!(kind, ImpactShake | LifePulse);
-                let px = if banner {
+                let combat = kind == CombatLunge;
+                let safe = app.ui_bounds();
+                let px = if combat {
+                    (safe.width() / (c.text.chars().count() as f32 * 0.56 + 2.))
+                        .clamp(11., (w * 0.25).clamp(17., 25.))
+                } else if banner {
                     (w * 0.21).clamp(15., 25.)
                 } else if is_hit {
                     (w * 0.28).clamp(20., 30.)
@@ -970,7 +1088,14 @@ fn animate(
                 let width = ((c.text.chars().count() as f32 * 0.65 + 1.35) * px).min(view.x * 0.94);
                 let pad = Vec2::new(width * 0.5 + 6., px);
                 let mut pos = b;
-                if banner {
+                if combat {
+                    // Anchor the label independently of the moving card.
+                    pos.x = safe.center().x;
+                    pos.y = safe.min.y + (safe.height() * 0.11).clamp(23., 89.);
+                    if moving.part == Part::Text {
+                        color = Color::srgb(1., 0.95, 0.80);
+                    }
+                } else if banner {
                     pos.y -= (1. - smooth(t * 4.)) * 18.;
                 } else {
                     pos.y -= (0.12 + 0.52 * smooth(t)) * w;
@@ -980,7 +1105,7 @@ fn animate(
                 }
                 position = pos.clamp(pad.min(view / 2.), (view - pad).max(view / 2.));
                 let pop = (1. - smooth(progress * 3.)) * (PI * progress * 3.).sin();
-                tf.scale = Vec3::splat(1. + 0.13 * pop);
+                tf.scale = Vec3::splat(if combat { 1. } else { 1. + 0.13 * pop });
                 if moving.part == Part::Text {
                     size = Vec2::new(width, px * 1.22);
                     if let Some(mut font) = font {
@@ -1052,6 +1177,59 @@ mod tests {
                 assert!(sample(0.35).is_finite());
             }
         }
+    }
+
+    #[test]
+    fn combat_displays_each_source_once_on_guest_and_preserves_a_static_recap() {
+        use fcg_net::PlayerView;
+        let mut app = GameAppState::new(DeviceFormFactor::Handheld, 360, 800);
+        app.start_ai_match(MatchMode::QuickAi(Difficulty::Easy), None);
+        app.match_mode = MatchMode::LanGuest;
+        app.reduced_motion = false;
+        let old = PlayerView::from_state(app.match_state.as_ref().unwrap(), PlayerId::P1);
+        let mut next = old.clone();
+        app.lan.guest_view = Some(old);
+        next.last_seq += 1;
+        next.my_life -= 5;
+        let vampire = app.db.get_by_name("Vampire").unwrap();
+        next.player_hits = vec![
+            PlayerHit {
+                source: 4,
+                card_id: vampire.id.clone(),
+                name: vampire.name.clone(),
+                defender: PlayerId::P1,
+                amount: 3,
+            },
+            PlayerHit {
+                source: 9,
+                card_id: String::new(),
+                name: "Wolf".into(),
+                defender: PlayerId::P1,
+                amount: 2,
+            },
+        ];
+        let wire = serde_json::to_vec(&next).unwrap();
+        let decoded = serde_json::from_slice(&wire).unwrap();
+        guest_update(&mut app, &decoded);
+        assert_eq!(app.cinema.combat.len(), 2);
+        let first = &app.cinema.combat[0];
+        assert_eq!(first.from, Spot::Unit(4));
+        assert_eq!(first.to, Spot::Life(PlayerId::P1));
+        assert_eq!(first.face.as_ref(), Some(&next.player_hits[0].card_id));
+        assert_eq!(first.text, "Vampire hit you for 3");
+        assert!(app.cinema.combat[1].face.is_none());
+        assert!(!app.cinema.pending.iter().any(|c| c.kind == Kind::LifePulse));
+        app.lan.guest_view = Some(next.clone());
+        guest_update(&mut app, &next);
+        assert_eq!(app.cinema.combat.len(), 2);
+        app.cinema.clear();
+        app.reduced_motion = true;
+        app.combat_report.clear();
+        player_hits(&mut app, &next.player_hits);
+        assert!(app.combat_report.contains("Vampire hit you for 3"));
+        assert!(app.combat_report.contains("Wolf hit you for 2"));
+        assert!(!app.cinema.busy());
+        assert!(app.cinema.combat.is_empty());
     }
 
     #[test]

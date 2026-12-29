@@ -56,6 +56,7 @@ impl GameAppState {
             self.active_play_accum = 0.0;
             self.profile.play_timer.current_match_secs = 0;
             self.cinema.clear();
+            self.combat_report.clear();
             self.profile.play_timer.record_action();
             self.victory_state = None;
             self.picker = None;

@@ -86,6 +86,53 @@ mod tests {
     }
 
     #[test]
+    fn free_gear_does_not_keep_the_ai_in_build_forever() {
+        use fcg_core::state::{Action, Phase, TargetChoice};
+
+        let db = load_db();
+        let deck = build_starter_deck(&db, Faction::Ember);
+        let mut state = GameState::new(&db, deck.clone(), deck, 17).unwrap();
+        let actor = state.priority_player;
+        state.player_mut(actor).hand = vec!["0001".into(), "0001".into(), "0058".into()];
+        state.player_mut(actor).essence.ember = 7;
+        for _ in 0..2 {
+            state
+                .apply_action(
+                    &db,
+                    Action::PlaySoldier {
+                        hand_index: 0,
+                        target: TargetChoice::None,
+                    },
+                )
+                .unwrap();
+        }
+        state
+            .apply_action(
+                &db,
+                Action::PlayRelic {
+                    hand_index: 0,
+                    target: TargetChoice::None,
+                },
+            )
+            .unwrap();
+
+        let mut rng = GameRng::new(22);
+        for _ in 0..8 {
+            let action = choose_action(
+                &db,
+                &state,
+                MctsConfig::for_difficulty(Difficulty::Easy),
+                &mut rng,
+            );
+            state.apply_action(&db, action).unwrap();
+            if state.phase != Phase::FirstBuild {
+                break;
+            }
+        }
+        assert_ne!(state.phase, Phase::FirstBuild, "{:?}", state.log);
+    }
+
+    #[test]
     fn mcts_hard_beats_easy_heuristic_in_mirror_benchmark() {
         let db = load_db();
         let hard = MctsConfig::deterministic(Difficulty::Hard, 32, 8);

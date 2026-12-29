@@ -271,7 +271,9 @@ impl PlayerProfile {
 
     /// Total unopened booster packs available (from 30-min active play + campaign boss bonuses).
     pub fn total_pending_boosters(&self) -> u32 {
-        self.play_timer.pending_boosters + self.progress.bonus_boosters_earned
+        self.play_timer
+            .pending_boosters
+            .saturating_add(self.progress.bonus_boosters_earned)
     }
 
     /// Progress toward next 30-minute booster pack in seconds (0..1800).

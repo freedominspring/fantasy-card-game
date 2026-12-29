@@ -857,6 +857,40 @@ mod tests {
     }
 
     #[test]
+    fn hits_preserve_duplicate_attackers_and_only_report_damage_after_prevention() {
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        let a = put_permanent(&mut g, &db, PlayerId::P0, "Vampire", false);
+        let b = put_permanent(&mut g, &db, PlayerId::P0, "Vampire", false);
+        g.phase = Phase::BattleDeclareAttackers;
+        g.players[1].prevent_next_damage = 2;
+        g.apply_action(
+            &db,
+            Action::DeclareAttackers {
+                attackers: vec![b, a],
+            },
+        )
+        .unwrap();
+        assert!(g.player_hits.is_empty());
+        g.apply_action(&db, Action::NoBlocks).unwrap();
+        assert_eq!(g.players[1].life, 16);
+        assert_eq!(
+            g.player_hits
+                .iter()
+                .map(|h| (h.source, h.amount))
+                .collect::<Vec<_>>(),
+            vec![(b, 1), (a, 3)]
+        );
+        for hit in &g.player_hits {
+            assert_eq!(hit.defender, PlayerId::P1);
+            assert_eq!(hit.name, "Vampire");
+            assert_eq!(hit.card_id, db.get_by_name("Vampire").unwrap().id);
+        }
+        g.apply_action(&db, Action::PassPriority).unwrap();
+        assert!(g.player_hits.is_empty());
+    }
+
+    #[test]
     fn multiple_blockers_share_damage_and_first_strike_does_not_unblock_twinblow() {
         let db = load_db();
         let mut g = setup_clean_game(&db);
@@ -876,6 +910,7 @@ mod tests {
         assert!(g.permanent(b1).is_none());
         assert!(g.permanent(b2).is_none());
         assert_eq!(g.permanent(attacker).unwrap().damage, 0);
+        assert!(g.player_hits.is_empty());
         assert_eq!(g.players[1].life, 20);
     }
 

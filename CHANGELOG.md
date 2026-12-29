@@ -2,7 +2,11 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.8.0] - Unreleased
+## [0.8.0] - 2026-12-29
+
+- Moved Pass to the centre of a fixed mobile command bar, increased touch target sizes and respected Android navigation insets. Android Back closes overlays or focuses Menu in a duel. Pass now opens the required discard choices.
+- Added individual attacker reveals, source highlights, life impacts and a combat recap in Moves and results. Guests receive only public combat hit details.
+- Fixed repeated free equipment moves by the AI, blocked LAN joins, and freezes or overflows from damaged quest and booster counters.
 
 - Added a responsive animated tabletop, hand gestures, combat and damage effects, pack reveals, animated results and a saved reduced-motion option. Added Android TV native button support and a card inspector for the collection.
 
