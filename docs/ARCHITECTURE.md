@@ -61,3 +61,7 @@
 - `crates/client/src/profile.rs`: Persistent local `PlayerProfile` (first-install randomized starter deck, collection, supply caps, 30-min booster timer, campaign XP/levels, deck builder, trade ledger).
 - `crates/client/src/lan_session.rs`: Non-blocking Bevy LAN session & atomic trade controller.
 - `scripts/package_release.sh`: Rebuilds Windows x64 zip and Android arm64 APK bundling finished card art as release assets only (never committed to Git).
+
+### v0.7.0 Additions
+- crates/client/src/polish.rs: pure, unit-tested helpers for target options, numpad, Bezier splines, particles, tutorial steps, and auto-pass.
+- crates/client/src/app.rs: target picker, tutorial and zoom overlays, FX layer, phase strip, numpad UI.
