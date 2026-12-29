@@ -12,6 +12,10 @@ use crate::input::{
 };
 use crate::lan_session::{apply_local_trade_commit, LanEvent, LanRuntime};
 use crate::layout::{DeviceFormFactor, LayoutProfile, LayoutSpec};
+use crate::polish::{
+    burst, hand_card_options, needs_picker, numpad_move, permanent_options, should_auto_pass,
+    step_particles, FxStyle, NumpadKey, Particle, TargetOption, TravelFx, TUTORIAL_STEPS,
+};
 use crate::profile::{PlayerProfile, BOOSTER_INTERVAL_SECS};
 use crate::screens::{
     AppScreen, BoosterScreenState, CampaignScreenState, CollectionScreenState, LanLobbyUiState,
@@ -71,8 +75,11 @@ pub fn run_app(form_factor: DeviceFormFactor, win_size: Option<(f32, f32)>) {
                 handle_keyboard_and_gamepad_input,
                 handle_text_input_for_lan_ip,
                 handle_ui_button_clicks,
+                track_card_hover,
                 step_ai_lan_and_events,
+                step_fx_and_auto_pass,
                 rebuild_ui_when_dirty,
+                render_fx_layer,
             )
                 .chain(),
         )
@@ -179,6 +186,26 @@ struct GameAppState {
     art_handles: HashMap<String, Handle<Image>>,
     status_banner: String,
     dirty: bool,
+    // v0.7.0 board feel
+    picker: Option<TargetPickerState>,
+    picker_focus: usize,
+    hovered_card: Option<String>,
+    auto_pass: bool,
+    auto_pass_cooldown: f32,
+    tutorial_open: bool,
+    tutorial_step: usize,
+    show_deep_hint: bool,
+    numpad_focus: usize,
+    travels: Vec<TravelFx>,
+    particles: Vec<Particle>,
+    fx_seed: u64,
+    viewport: (f32, f32),
+}
+
+#[derive(Debug, Clone)]
+struct TargetPickerState {
+    title: String,
+    options: Vec<TargetOption>,
 }
 
 impl GameAppState {
@@ -188,6 +215,7 @@ impl GameAppState {
         let sfx_bank = SfxBank::load_default();
         let layout = LayoutSpec::compute(w, h, form_factor);
         let profile = PlayerProfile::load_or_create(&db);
+        let tutorial_open = !profile.tutorial_seen;
         let lan = LanRuntime::new(CARDS_JSON, &profile.device_id);
 
         #[cfg(not(target_os = "android"))]
@@ -243,6 +271,19 @@ impl GameAppState {
             art_handles: HashMap::new(),
             status_banner: "Welcome to Fantasy Card Game — By Melodium House".into(),
             dirty: true,
+            picker: None,
+            picker_focus: 0,
+            hovered_card: None,
+            auto_pass: false,
+            auto_pass_cooldown: 0.0,
+            tutorial_open,
+            tutorial_step: 0,
+            show_deep_hint: false,
+            numpad_focus: 0,
+            travels: Vec::new(),
+            particles: Vec::new(),
+            fx_seed: 0x9E37_79B9,
+            viewport: (w as f32, h as f32),
         }
     }
 
@@ -412,7 +453,69 @@ impl GameAppState {
                 });
                 self.pending_sfx
                     .push(event_to_sfx(&ev, faction).to_string());
+                self.spawn_event_fx(&ev);
             }
+        }
+    }
+
+    /// Spawn card-travel splines and particle bursts for attacks, spells, summons, draws, destruction.
+    fn spawn_event_fx(&mut self, ev: &GameEvent) {
+        let (vw, vh) = self.viewport;
+        let style = match ev {
+            GameEvent::CombatDeclared { .. } | GameEvent::DamageDealt { .. } => {
+                Some(FxStyle::Attack)
+            }
+            GameEvent::StackPushed { .. } | GameEvent::StackResolved { .. } => Some(FxStyle::Spell),
+            GameEvent::PermanentDestroyed { .. } => Some(FxStyle::Destroy),
+            GameEvent::PermanentEnteredPlay { .. } | GameEvent::TokenCreated { .. } => {
+                Some(FxStyle::Summon)
+            }
+            GameEvent::CardDrawn { .. } | GameEvent::LandPlayed { .. } => Some(FxStyle::Draw),
+            _ => None,
+        };
+        let Some(style) = style else { return };
+        let label = match ev {
+            GameEvent::StackPushed { card_id, .. }
+            | GameEvent::StackResolved { card_id, .. }
+            | GameEvent::PermanentEnteredPlay { card_id, .. }
+            | GameEvent::PermanentDestroyed { card_id, .. }
+            | GameEvent::CardDrawn { card_id, .. }
+            | GameEvent::LandPlayed { card_id, .. } => self
+                .db
+                .get(card_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_default(),
+            GameEvent::TokenCreated { token_name, .. } => token_name.clone(),
+            GameEvent::CombatDeclared { .. } => "Attack!".into(),
+            GameEvent::DamageDealt { .. } => "Hit!".into(),
+            _ => String::new(),
+        };
+        let (from, to) = match style {
+            FxStyle::Attack => ((vw * 0.5, vh * 0.62), (vw * 0.5, vh * 0.16)),
+            FxStyle::Spell => ((vw * 0.35, vh * 0.88), (vw * 0.62, vh * 0.38)),
+            FxStyle::Destroy => ((vw * 0.55, vh * 0.40), (vw * 0.55, vh * 0.40)),
+            FxStyle::Summon => ((vw * 0.30, vh * 0.90), (vw * 0.45, vh * 0.62)),
+            FxStyle::Draw => ((vw * 0.92, vh * 0.50), (vw * 0.50, vh * 0.90)),
+        };
+        if style != FxStyle::Destroy {
+            self.travels.push(TravelFx::new(style, label, from, to));
+        }
+        self.fx_seed = self
+            .fx_seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1);
+        self.particles.extend(burst(style, to, self.fx_seed));
+        if self.particles.len() > 400 {
+            let drop = self.particles.len() - 400;
+            self.particles.drain(0..drop);
+        }
+    }
+
+    fn local_actor(&self) -> PlayerId {
+        if self.match_mode == MatchMode::LanGuest {
+            PlayerId::P1
+        } else {
+            PlayerId::P0
         }
     }
 }
@@ -476,6 +579,16 @@ enum UiAction {
     TradeAbort,
     // In-Match
     PlayHandCard(usize),
+    PermanentClicked(u64),
+    PickerChoose(usize),
+    PickerCancel,
+    ToggleAutoPass,
+    OpenTutorial,
+    TutorialNext,
+    TutorialPrev,
+    TutorialToggleDeep,
+    TutorialClose,
+    Numpad(NumpadKey),
     AttackAll,
     NoBlocks,
     PassPriority,
@@ -492,6 +605,7 @@ fn handle_window_resize(mut events: EventReader<WindowResized>, mut app: ResMut<
         let w = ev.width.max(320.0) as u32;
         let h = ev.height.max(320.0) as u32;
         app.layout = LayoutSpec::compute(w, h, app.form_factor);
+        app.viewport = (ev.width.max(320.0), ev.height.max(320.0));
         app.dirty = true;
     }
 }
@@ -631,6 +745,73 @@ fn handle_keyboard_and_gamepad_input(
     }
 
     for action in actions {
+        // Tutorial overlay captures navigation first
+        if app.tutorial_open {
+            match action {
+                SemanticUiAction::NavigateRight | SemanticUiAction::Confirm => {
+                    if app.tutorial_step + 1 < TUTORIAL_STEPS.len() {
+                        app.tutorial_step += 1;
+                    } else {
+                        tutorial_close(&mut app);
+                    }
+                }
+                SemanticUiAction::NavigateLeft => {
+                    app.tutorial_step = app.tutorial_step.saturating_sub(1);
+                }
+                SemanticUiAction::NavigateUp | SemanticUiAction::NavigateDown => {
+                    app.show_deep_hint = !app.show_deep_hint;
+                }
+                SemanticUiAction::Back => tutorial_close(&mut app),
+                _ => {}
+            }
+            app.dirty = true;
+            continue;
+        }
+        // Target picker overlay: D-pad/arrows move, A/Enter chooses, B/Esc cancels
+        if app.picker.is_some() {
+            let len = app
+                .picker
+                .as_ref()
+                .map(|p| p.options.len())
+                .unwrap_or(0)
+                .max(1);
+            match action {
+                SemanticUiAction::NavigateLeft | SemanticUiAction::NavigateUp => {
+                    app.picker_focus = (app.picker_focus + len - 1) % len;
+                }
+                SemanticUiAction::NavigateRight | SemanticUiAction::NavigateDown => {
+                    app.picker_focus = (app.picker_focus + 1) % len;
+                }
+                SemanticUiAction::Confirm => {
+                    let idx = app.picker_focus;
+                    picker_choose(&mut app, idx);
+                }
+                SemanticUiAction::Back => app.picker = None,
+                _ => {}
+            }
+            app.dirty = true;
+            continue;
+        }
+        // LAN lobby numpad navigation with D-pad / arrows
+        if app.screen == AppScreen::LanLobby {
+            let moved = match action {
+                SemanticUiAction::NavigateLeft => Some((-1, 0)),
+                SemanticUiAction::NavigateRight => Some((1, 0)),
+                SemanticUiAction::NavigateUp => Some((0, -1)),
+                SemanticUiAction::NavigateDown => Some((0, 1)),
+                _ => None,
+            };
+            if let Some((dx, dy)) = moved {
+                app.numpad_focus = numpad_move(app.numpad_focus, dx, dy);
+                app.dirty = true;
+                continue;
+            }
+            if action == SemanticUiAction::Confirm {
+                let key = NumpadKey::GRID[app.numpad_focus % 16];
+                numpad_press(&mut app, key);
+                continue;
+            }
+        }
         match app.screen {
             AppScreen::MainMenu => match action {
                 SemanticUiAction::NavigateUp | SemanticUiAction::NavigateLeft => {
@@ -842,38 +1023,356 @@ fn apply_local_player_action(app: &mut GameAppState, desired: Action) {
 }
 
 fn play_hand_card_at(app: &mut GameAppState, hand_idx: usize) {
-    let card_id = if app.match_mode == MatchMode::LanGuest {
-        app.lan
-            .guest_view
+    if app.match_mode != MatchMode::LanGuest {
+        let actor = app.local_actor();
+        let options = app
+            .match_state
             .as_ref()
-            .and_then(|v| v.my_hand.get(hand_idx).cloned())
-    } else {
-        app.match_state
-            .as_ref()
-            .and_then(|st| st.player(PlayerId::P0).hand.get(hand_idx).cloned())
-    };
+            .map(|st| hand_card_options(&app.db, st, actor, hand_idx))
+            .unwrap_or_default();
+        if options.is_empty() {
+            app.status_banner = "That card can't be played right now.".into();
+            app.dirty = true;
+            return;
+        }
+        if needs_picker(&options) {
+            let name = app
+                .match_state
+                .as_ref()
+                .and_then(|st| st.player(actor).hand.get(hand_idx).cloned())
+                .and_then(|id| app.db.get(&id).map(|c| c.name.clone()))
+                .unwrap_or_else(|| "Card".into());
+            app.picker = Some(TargetPickerState {
+                title: format!("Choose a target / mode for {}", name),
+                options,
+            });
+            app.picker_focus = 0;
+            app.pending_sfx.push("trigger_glow".into());
+            app.dirty = true;
+            return;
+        }
+        apply_local_player_action(app, options[0].action.clone());
+        return;
+    }
+
+    // LAN guest: the host validates; offer visible targets from the synced view.
+    let card_id = app
+        .lan
+        .guest_view
+        .as_ref()
+        .and_then(|v| v.my_hand.get(hand_idx).cloned());
     let Some(card_id) = card_id else { return };
     let ctype = app.db.get(&card_id).map(|c| c.card_type);
-    let act = match ctype {
+    let mk = |t: TargetChoice| match ctype {
         Some(CardType::Land) => Action::PlayLand {
             hand_index: hand_idx,
         },
         Some(CardType::Soldier) => Action::PlaySoldier {
             hand_index: hand_idx,
-            target: TargetChoice::None,
+            target: t,
         },
         Some(CardType::Relic) => Action::PlayRelic {
             hand_index: hand_idx,
-            target: TargetChoice::None,
+            target: t,
         },
         _ => Action::CastSpell {
             hand_index: hand_idx,
             chosen_x: 0,
             mode: 0,
-            target: TargetChoice::None,
+            target: t,
         },
     };
-    apply_local_player_action(app, act);
+    if ctype == Some(CardType::Land) {
+        apply_local_player_action(app, mk(TargetChoice::None));
+        return;
+    }
+    let mut options = vec![TargetOption {
+        action: mk(TargetChoice::None),
+        label: "No target".into(),
+        permanent: None,
+        player: None,
+    }];
+    options.push(TargetOption {
+        action: mk(TargetChoice::Player(PlayerId::P0)),
+        label: "Opponent".into(),
+        permanent: None,
+        player: Some(PlayerId::P0),
+    });
+    if let Some(v) = &app.lan.guest_view {
+        for p in &v.permanents {
+            options.push(TargetOption {
+                action: mk(TargetChoice::Permanent(p.id)),
+                label: format!(
+                    "{} ({})",
+                    p.name,
+                    if p.controller == PlayerId::P1 {
+                        "yours"
+                    } else {
+                        "enemy"
+                    }
+                ),
+                permanent: Some(p.id),
+                player: None,
+            });
+        }
+    }
+    let name = app
+        .db
+        .get(&card_id)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    app.picker = Some(TargetPickerState {
+        title: format!("Choose a target for {} (or 'No target')", name),
+        options,
+    });
+    app.picker_focus = 0;
+    app.dirty = true;
+}
+
+fn permanent_clicked(app: &mut GameAppState, pid: u64) {
+    if app.match_mode == MatchMode::LanGuest {
+        return;
+    }
+    let actor = app.local_actor();
+    let options = app
+        .match_state
+        .as_ref()
+        .map(|st| permanent_options(&app.db, st, actor, pid))
+        .unwrap_or_default();
+    if options.is_empty() {
+        app.status_banner = "No ability available on that permanent right now.".into();
+    } else if options.len() == 1 && !needs_picker(&options) {
+        apply_local_player_action(app, options[0].action.clone());
+        return;
+    } else {
+        app.picker = Some(TargetPickerState {
+            title: "Choose an ability / target".into(),
+            options,
+        });
+        app.picker_focus = 0;
+    }
+    app.dirty = true;
+}
+
+fn picker_choose(app: &mut GameAppState, idx: usize) {
+    if let Some(p) = app.picker.take() {
+        if let Some(opt) = p.options.get(idx) {
+            apply_local_player_action(app, opt.action.clone());
+        }
+    }
+    app.dirty = true;
+}
+
+fn tutorial_close(app: &mut GameAppState) {
+    app.tutorial_open = false;
+    if !app.profile.tutorial_seen {
+        app.profile.tutorial_seen = true;
+        let _ = app.profile.save_default();
+    }
+    app.dirty = true;
+}
+
+fn numpad_press(app: &mut GameAppState, key: NumpadKey) {
+    if key == NumpadKey::Connect {
+        let ip = app.lan_ui.manual_ip.clone();
+        let app_ref = &mut *app;
+        match app_ref.lan.join_ip(&ip, MATCH_TCP_PORT, &app_ref.profile) {
+            Ok(()) => {
+                app.lan_ui.status_banner = format!(
+                    "Connecting to {}:{} — verifying version...",
+                    ip, MATCH_TCP_PORT
+                );
+            }
+            Err(e) => app.lan_ui.status_banner = e,
+        }
+    } else if key.apply(&mut app.lan_ui.manual_ip) {
+        app.pending_sfx.push("ui_click".into());
+    }
+    app.dirty = true;
+}
+
+#[derive(Component)]
+struct FxLayer;
+
+/// Track mouse hover / touch-hold over card buttons to show the zoom preview.
+fn track_card_hover(
+    interactions: Query<(&Interaction, &UiAction), Changed<Interaction>>,
+    mut app: ResMut<GameAppState>,
+) {
+    for (interaction, action) in &interactions {
+        let card = match action {
+            UiAction::PlayHandCard(idx) => {
+                if app.match_mode == MatchMode::LanGuest {
+                    app.lan
+                        .guest_view
+                        .as_ref()
+                        .and_then(|v| v.my_hand.get(*idx).cloned())
+                } else {
+                    app.match_state
+                        .as_ref()
+                        .and_then(|st| st.player(PlayerId::P0).hand.get(*idx).cloned())
+                }
+            }
+            UiAction::PermanentClicked(pid) => app
+                .match_state
+                .as_ref()
+                .and_then(|st| st.permanents.iter().find(|p| p.id == *pid))
+                .map(|p| p.card_id.clone())
+                .or_else(|| {
+                    app.lan
+                        .guest_view
+                        .as_ref()
+                        .and_then(|v| v.permanents.iter().find(|p| p.id == *pid))
+                        .map(|p| p.card_id.clone())
+                }),
+            UiAction::SelectCard(id) => Some(id.clone()),
+            _ => None,
+        };
+        let Some(card) = card else { continue };
+        match interaction {
+            Interaction::Hovered | Interaction::Pressed => {
+                if app.hovered_card.as_deref() != Some(card.as_str()) {
+                    app.hovered_card = Some(card);
+                    app.dirty = true;
+                }
+            }
+            Interaction::None => {
+                if app.hovered_card.as_deref() == Some(card.as_str()) {
+                    app.hovered_card = None;
+                    app.dirty = true;
+                }
+            }
+        }
+    }
+}
+
+/// Advance splines/particles and run Arena-style auto-pass.
+fn step_fx_and_auto_pass(time: Res<Time>, mut app: ResMut<GameAppState>) {
+    let dt = time.delta_secs();
+    let had_fx = !app.travels.is_empty() || !app.particles.is_empty();
+    for t in &mut app.travels {
+        t.elapsed += dt;
+    }
+    // Burst particles when a travelling card/bolt lands.
+    let landed: Vec<(FxStyle, (f32, f32))> = app
+        .travels
+        .iter()
+        .filter(|t| t.done())
+        .map(|t| (t.style, t.to))
+        .collect();
+    app.travels.retain(|t| !t.done());
+    for (style, at) in landed {
+        app.fx_seed = app
+            .fx_seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(7);
+        let seed = app.fx_seed;
+        app.particles.extend(burst(style, at, seed));
+    }
+    step_particles(&mut app.particles, dt);
+    if had_fx {
+        app.dirty = true;
+    }
+
+    if app.screen == AppScreen::Match && app.auto_pass && app.picker.is_none() && !app.tutorial_open
+    {
+        app.auto_pass_cooldown -= dt;
+        if app.auto_pass_cooldown <= 0.0 && app.match_mode != MatchMode::LanGuest {
+            let actor = app.local_actor();
+            let pass = app
+                .match_state
+                .as_ref()
+                .is_some_and(|st| should_auto_pass(&app.db, st, actor, true));
+            if pass {
+                apply_local_player_action(&mut app, Action::PassPriority);
+                app.auto_pass_cooldown = 0.35;
+            }
+        }
+    }
+}
+
+/// Draw travelling cards/bolts and particles on an absolute overlay layer.
+fn render_fx_layer(
+    mut commands: Commands,
+    existing: Query<Entity, With<FxLayer>>,
+    app: Res<GameAppState>,
+) {
+    if app.travels.is_empty() && app.particles.is_empty() && existing.is_empty() {
+        return;
+    }
+    for e in &existing {
+        commands.entity(e).despawn_recursive();
+    }
+    if app.screen != AppScreen::Match || (app.travels.is_empty() && app.particles.is_empty()) {
+        return;
+    }
+    commands
+        .spawn((
+            FxLayer,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            ZIndex(50),
+        ))
+        .with_children(|layer| {
+            for t in &app.travels {
+                let (x, y) = t.position();
+                let [r, g, b] = t.style.color();
+                let fade = 1.0 - (t.progress() - 0.8).max(0.0) * 4.0;
+                let (w, h) = if t.style == FxStyle::Spell {
+                    (26.0, 26.0)
+                } else {
+                    (64.0, 90.0)
+                };
+                layer
+                    .spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(x - w / 2.0),
+                            top: Val::Px(y - h / 2.0),
+                            width: Val::Px(w),
+                            height: Val::Px(h),
+                            border: UiRect::all(Val::Px(2.0)),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(r, g, b, 0.85 * fade.max(0.0))),
+                        BorderColor(Color::srgba(1.0, 1.0, 1.0, 0.8 * fade.max(0.0))),
+                    ))
+                    .with_children(|c| {
+                        if t.style != FxStyle::Spell {
+                            c.spawn((
+                                Text::new(t.label.clone()),
+                                TextFont {
+                                    font_size: 9.0,
+                                    ..default()
+                                },
+                                TextColor(Color::WHITE),
+                            ));
+                        }
+                    });
+            }
+            for p in &app.particles {
+                let a = (p.life / p.max_life).clamp(0.0, 1.0);
+                layer.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(p.x),
+                        top: Val::Px(p.y),
+                        width: Val::Px(p.size),
+                        height: Val::Px(p.size),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(p.color[0], p.color[1], p.color[2], a)),
+                ));
+            }
+        });
 }
 
 fn handle_ui_button_clicks(
@@ -1212,6 +1711,44 @@ fn handle_ui_button_clicks(
             }
             // In-Match
             UiAction::PlayHandCard(idx) => play_hand_card_at(&mut app, idx),
+            UiAction::PermanentClicked(pid) => permanent_clicked(&mut app, pid),
+            UiAction::PickerChoose(i) => picker_choose(&mut app, i),
+            UiAction::PickerCancel => {
+                app.picker = None;
+                app.dirty = true;
+            }
+            UiAction::ToggleAutoPass => {
+                app.auto_pass = !app.auto_pass;
+                app.status_banner = if app.auto_pass {
+                    "Auto-Pass ON: passes automatically when you have nothing to do.".into()
+                } else {
+                    "Auto-Pass OFF".into()
+                };
+                app.dirty = true;
+            }
+            UiAction::OpenTutorial => {
+                app.tutorial_open = true;
+                app.tutorial_step = 0;
+                app.dirty = true;
+            }
+            UiAction::TutorialNext => {
+                if app.tutorial_step + 1 < TUTORIAL_STEPS.len() {
+                    app.tutorial_step += 1;
+                } else {
+                    tutorial_close(&mut app);
+                }
+                app.dirty = true;
+            }
+            UiAction::TutorialPrev => {
+                app.tutorial_step = app.tutorial_step.saturating_sub(1);
+                app.dirty = true;
+            }
+            UiAction::TutorialToggleDeep => {
+                app.show_deep_hint = !app.show_deep_hint;
+                app.dirty = true;
+            }
+            UiAction::TutorialClose => tutorial_close(&mut app),
+            UiAction::Numpad(k) => numpad_press(&mut app, k),
             UiAction::AttackAll => {
                 let attackers = app
                     .match_state
@@ -1600,6 +2137,24 @@ fn rebuild_ui_when_dirty(
             AppScreen::VictorySummary => build_victory_ui(root, &app),
             AppScreen::Match => build_match_ui(root, &mut app, &asset_server, &images),
         });
+
+    if app.screen == AppScreen::Match {
+        if let Some(card_id) = app.hovered_card.clone() {
+            commands.spawn(zoom_preview_bundle()).with_children(|z| {
+                build_zoom_preview(z, &mut app, &asset_server, &images, &card_id)
+            });
+        }
+        if app.picker.is_some() {
+            commands
+                .spawn(overlay_bundle(0.72))
+                .with_children(|o| build_target_picker(o, &app));
+        }
+    }
+    if app.tutorial_open {
+        commands
+            .spawn(overlay_bundle(0.82))
+            .with_children(|o| build_tutorial_overlay(o, &app));
+    }
 }
 
 fn build_main_menu_ui(root: &mut ChildBuilder, app: &GameAppState) {
@@ -1685,6 +2240,11 @@ fn build_main_menu_ui(root: &mut ChildBuilder, app: &GameAppState) {
                     format!("Booster Packs ({} ready)", pending_packs),
                     UiAction::OpenBoosters,
                     Color::srgb(0.56, 0.36, 0.14),
+                ),
+                (
+                    "How to Play (Tutorial)".into(),
+                    UiAction::OpenTutorial,
+                    Color::srgb(0.22, 0.40, 0.46),
                 ),
                 (
                     "Credits".into(),
@@ -2305,6 +2865,36 @@ fn build_lan_lobby_ui(root: &mut ChildBuilder, app: &GameAppState) {
         });
 
         col.spawn((
+            Text::new(format!("Host IP: [{}]   (on-screen numpad works with touch, mouse, and controller)", app.lan_ui.manual_ip)),
+            TextFont { font_size: 16.0, ..default() },
+            TextColor(Color::srgb(0.98, 0.92, 0.66)),
+        ));
+        col.spawn(Node {
+            flex_direction: FlexDirection::Column,
+            ..default()
+        })
+        .with_children(|pad| {
+            for row_i in 0..4 {
+                pad.spawn(Node { flex_direction: FlexDirection::Row, ..default() })
+                    .with_children(|row| {
+                        for col_i in 0..4 {
+                            let idx = row_i * 4 + col_i;
+                            if row_i == 3 && (col_i == 1 || col_i == 3) {
+                                continue; // 0 and Connect span visually via duplicates skipped
+                            }
+                            let key = NumpadKey::GRID[idx];
+                            let bg = match key {
+                                NumpadKey::Connect => Color::srgb(0.20, 0.48, 0.30),
+                                NumpadKey::Backspace | NumpadKey::Clear => Color::srgb(0.40, 0.28, 0.26),
+                                _ => Color::srgb(0.24, 0.28, 0.38),
+                            };
+                            spawn_btn(row, key.label(), UiAction::Numpad(key), bg, app.numpad_focus == idx);
+                        }
+                    });
+            }
+        });
+
+        col.spawn((
             Text::new("Discovered Same-Network Peers (incompatible versions shown greyed out with reason):"),
             TextFont { font_size: 14.0, ..default() },
             TextColor(Color::WHITE),
@@ -2756,11 +3346,139 @@ fn build_match_ui(
         ));
         spawn_btn(
             top,
+            if app.auto_pass {
+                "Auto-Pass: ON"
+            } else {
+                "Auto-Pass: OFF"
+            },
+            UiAction::ToggleAutoPass,
+            if app.auto_pass {
+                Color::srgb(0.20, 0.48, 0.30)
+            } else {
+                Color::srgb(0.28, 0.30, 0.38)
+            },
+            false,
+        );
+        spawn_btn(
+            top,
             "Concede",
             UiAction::Concede,
             Color::srgb(0.48, 0.20, 0.22),
             false,
         );
+    });
+
+    // Clear Arena-style phase indicator strip
+    let (phase_now, active_now, prio_now, stack_len) = if app.match_mode == MatchMode::LanGuest {
+        app.lan
+            .guest_view
+            .as_ref()
+            .map(|v| (v.phase, v.active_player, v.priority_player, v.stack.len()))
+            .unwrap_or((
+                fcg_core::state::Phase::FirstBuild,
+                PlayerId::P0,
+                PlayerId::P0,
+                0,
+            ))
+    } else {
+        app.match_state
+            .as_ref()
+            .map(|st| {
+                (
+                    st.phase,
+                    st.active_player,
+                    st.priority_player,
+                    st.stack.len(),
+                )
+            })
+            .unwrap_or((
+                fcg_core::state::Phase::FirstBuild,
+                PlayerId::P0,
+                PlayerId::P0,
+                0,
+            ))
+    };
+    let me = app.local_actor();
+    let phase_name = match phase_now {
+        fcg_core::state::Phase::FirstBuild => "FIRST BUILD",
+        fcg_core::state::Phase::BattleDeclareAttackers => "BATTLE: ATTACKERS",
+        fcg_core::state::Phase::BattleDeclareBlockers => "BATTLE: BLOCKERS",
+        fcg_core::state::Phase::SecondBuild => "SECOND BUILD",
+        fcg_core::state::Phase::CloseDiscard => "CLOSE / DISCARD",
+        fcg_core::state::Phase::GameOver => "GAME OVER",
+    };
+    let phases = [
+        ("Build", fcg_core::state::Phase::FirstBuild),
+        ("Attack", fcg_core::state::Phase::BattleDeclareAttackers),
+        ("Block", fcg_core::state::Phase::BattleDeclareBlockers),
+        ("Build 2", fcg_core::state::Phase::SecondBuild),
+        ("Close", fcg_core::state::Phase::CloseDiscard),
+    ];
+    root.spawn(Node {
+        flex_direction: FlexDirection::Row,
+        flex_wrap: FlexWrap::Wrap,
+        align_items: AlignItems::Center,
+        column_gap: Val::Px(4.0),
+        ..default()
+    })
+    .with_children(|strip| {
+        for (name, ph) in phases {
+            let current = ph == phase_now;
+            strip
+                .spawn((
+                    Node {
+                        padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
+                        border: UiRect::all(Val::Px(if current { 2.0 } else { 1.0 })),
+                        ..default()
+                    },
+                    BackgroundColor(if current {
+                        Color::srgb(0.62, 0.48, 0.14)
+                    } else {
+                        Color::srgb(0.16, 0.17, 0.22)
+                    }),
+                    BorderColor(if current {
+                        Color::srgb(1.0, 0.88, 0.45)
+                    } else {
+                        Color::srgb(0.35, 0.37, 0.44)
+                    }),
+                ))
+                .with_children(|c| {
+                    c.spawn((
+                        Text::new(name),
+                        TextFont {
+                            font_size: 13.0,
+                            ..default()
+                        },
+                        TextColor(if current {
+                            Color::WHITE
+                        } else {
+                            Color::srgb(0.62, 0.65, 0.72)
+                        }),
+                    ));
+                });
+        }
+        strip.spawn((
+            Text::new(format!(
+                "  {}  |  Turn: {}  |  Priority: {}{}",
+                phase_name,
+                if active_now == me {
+                    "Yours"
+                } else {
+                    "Opponent's"
+                },
+                if prio_now == me { "YOU" } else { "Opponent" },
+                if stack_len > 0 {
+                    format!("  |  Stack: {}", stack_len)
+                } else {
+                    String::new()
+                }
+            )),
+            TextFont {
+                font_size: 13.0,
+                ..default()
+            },
+            TextColor(Color::srgb(0.92, 0.94, 1.0)),
+        ));
     });
 
     // Battlefield rows
@@ -2786,14 +3504,24 @@ fn build_match_ui(
         .with_children(|row| {
             for id in opp_perms.iter().take(8) {
                 if let Some(c) = app.db.get(id) {
+                    let pid = perm_id_for(app, id);
+                    let targeted = is_targeted(app, pid);
                     row.spawn((
+                        Button,
+                        UiAction::PermanentClicked(pid),
                         Node {
                             padding: UiRect::all(Val::Px(5.0)),
                             margin: UiRect::all(Val::Px(2.0)),
+                            border: UiRect::all(Val::Px(if targeted { 3.0 } else { 1.0 })),
                             flex_direction: FlexDirection::Column,
                             ..default()
                         },
                         BackgroundColor(faction_color(c.factions.first().copied())),
+                        BorderColor(if targeted {
+                            Color::srgb(1.0, 0.35, 0.30)
+                        } else {
+                            Color::srgb(0.5, 0.52, 0.6)
+                        }),
                     ))
                     .with_children(|card_box| {
                         if let Some(h) = art_map.get(id) {
@@ -2835,14 +3563,24 @@ fn build_match_ui(
         .with_children(|row| {
             for id in my_perms.iter().take(8) {
                 if let Some(c) = app.db.get(id) {
+                    let pid = perm_id_for(app, id);
+                    let targeted = is_targeted(app, pid);
                     row.spawn((
+                        Button,
+                        UiAction::PermanentClicked(pid),
                         Node {
                             padding: UiRect::all(Val::Px(5.0)),
                             margin: UiRect::all(Val::Px(2.0)),
+                            border: UiRect::all(Val::Px(if targeted { 3.0 } else { 1.0 })),
                             flex_direction: FlexDirection::Column,
                             ..default()
                         },
                         BackgroundColor(faction_color(c.factions.first().copied())),
+                        BorderColor(if targeted {
+                            Color::srgb(1.0, 0.35, 0.30)
+                        } else {
+                            Color::srgb(0.5, 0.52, 0.6)
+                        }),
                     ))
                     .with_children(|card_box| {
                         if let Some(h) = art_map.get(id) {
@@ -2969,4 +3707,301 @@ fn build_match_ui(
                 );
             });
     });
+}
+
+fn overlay_bundle(alpha: f32) -> impl Bundle {
+    (
+        UiRoot,
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.02, 0.02, 0.05, alpha)),
+        ZIndex(80),
+    )
+}
+
+fn zoom_preview_bundle() -> impl Bundle {
+    (
+        UiRoot,
+        Node {
+            position_type: PositionType::Absolute,
+            right: Val::Px(16.0),
+            top: Val::Px(60.0),
+            width: Val::Px(250.0),
+            padding: UiRect::all(Val::Px(8.0)),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(4.0),
+            border: UiRect::all(Val::Px(2.0)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.05, 0.06, 0.10, 0.94)),
+        BorderColor(Color::srgb(1.0, 0.85, 0.35)),
+        ZIndex(60),
+    )
+}
+
+fn build_zoom_preview(
+    z: &mut ChildBuilder,
+    app: &mut GameAppState,
+    asset_server: &AssetServer,
+    images: &Assets<Image>,
+    card_id: &str,
+) {
+    let art = try_load_card_art(app, asset_server, images, card_id);
+    let Some(card) = app.db.get(card_id) else {
+        return;
+    };
+    if let Some(h) = art {
+        z.spawn((
+            ImageNode::new(h),
+            Node {
+                width: Val::Px(230.0),
+                height: Val::Px(322.0),
+                ..default()
+            },
+        ));
+    }
+    let supply = app.profile.format_supply_badge(card);
+    z.spawn((
+        Text::new(format!(
+            "#{} {} — {:?} (Cost {})",
+            card.id,
+            card.name,
+            card.card_type,
+            card.cost.total(0)
+        )),
+        TextFont {
+            font_size: 14.0,
+            ..default()
+        },
+        TextColor(Color::srgb(0.98, 0.90, 0.60)),
+    ));
+    if let (Some(a), Some(h)) = (card.attack, card.health) {
+        z.spawn((
+            Text::new(format!("{}/{}", a, h)),
+            TextFont {
+                font_size: 14.0,
+                ..default()
+            },
+            TextColor(Color::WHITE),
+        ));
+    }
+    z.spawn((
+        Text::new(card.rules_text.clone()),
+        TextFont {
+            font_size: 12.0,
+            ..default()
+        },
+        TextColor(Color::WHITE),
+    ));
+    z.spawn((
+        Text::new(supply),
+        TextFont {
+            font_size: 11.0,
+            ..default()
+        },
+        TextColor(Color::srgb(0.95, 0.90, 0.65)),
+    ));
+}
+
+fn build_target_picker(o: &mut ChildBuilder, app: &GameAppState) {
+    let Some(picker) = &app.picker else { return };
+    o.spawn((
+        Node {
+            width: Val::Percent(80.0),
+            max_height: Val::Percent(88.0),
+            padding: UiRect::all(Val::Px(16.0)),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(6.0),
+            border: UiRect::all(Val::Px(3.0)),
+            ..default()
+        },
+        BackgroundColor(Color::srgb(0.10, 0.11, 0.17)),
+        BorderColor(Color::srgb(1.0, 0.85, 0.35)),
+    ))
+    .with_children(|panel| {
+        panel.spawn((
+            Text::new(picker.title.clone()),
+            TextFont {
+                font_size: 22.0,
+                ..default()
+            },
+            TextColor(Color::srgb(0.98, 0.88, 0.55)),
+        ));
+        panel.spawn((
+            Text::new(
+                "Tap a target, click it, or use D-pad / arrows and A / Enter. B / Esc cancels.",
+            ),
+            TextFont {
+                font_size: 12.0,
+                ..default()
+            },
+            TextColor(Color::srgb(0.78, 0.82, 0.90)),
+        ));
+        panel
+            .spawn(Node {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                ..default()
+            })
+            .with_children(|grid| {
+                for (i, opt) in picker.options.iter().enumerate() {
+                    let bg = if opt.player.is_some() {
+                        Color::srgb(0.50, 0.24, 0.24)
+                    } else if opt.permanent.is_some() {
+                        Color::srgb(0.24, 0.36, 0.54)
+                    } else {
+                        Color::srgb(0.28, 0.30, 0.38)
+                    };
+                    spawn_btn(
+                        grid,
+                        &opt.label,
+                        UiAction::PickerChoose(i),
+                        bg,
+                        app.picker_focus == i,
+                    );
+                }
+            });
+        spawn_btn(
+            panel,
+            "Cancel",
+            UiAction::PickerCancel,
+            Color::srgb(0.40, 0.22, 0.24),
+            false,
+        );
+    });
+}
+
+fn build_tutorial_overlay(o: &mut ChildBuilder, app: &GameAppState) {
+    let idx = app.tutorial_step.min(TUTORIAL_STEPS.len() - 1);
+    let step = &TUTORIAL_STEPS[idx];
+    o.spawn((
+        Node {
+            width: Val::Percent(78.0),
+            padding: UiRect::all(Val::Px(18.0)),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(8.0),
+            border: UiRect::all(Val::Px(3.0)),
+            ..default()
+        },
+        BackgroundColor(Color::srgb(0.09, 0.10, 0.16)),
+        BorderColor(Color::srgb(0.95, 0.82, 0.45)),
+    ))
+    .with_children(|panel| {
+        panel.spawn((
+            Text::new(format!(
+                "HOW TO PLAY  ({}/{})",
+                idx + 1,
+                TUTORIAL_STEPS.len()
+            )),
+            TextFont {
+                font_size: 13.0,
+                ..default()
+            },
+            TextColor(Color::srgb(0.75, 0.80, 0.90)),
+        ));
+        panel.spawn((
+            Text::new(step.title),
+            TextFont {
+                font_size: 26.0,
+                ..default()
+            },
+            TextColor(Color::srgb(0.98, 0.88, 0.55)),
+        ));
+        panel.spawn((
+            Text::new(step.simple),
+            TextFont {
+                font_size: 18.0,
+                ..default()
+            },
+            TextColor(Color::WHITE),
+        ));
+        if app.show_deep_hint {
+            panel.spawn((
+                Text::new(format!("Deeper: {}", step.deep)),
+                TextFont {
+                    font_size: 14.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.80, 0.90, 1.0)),
+            ));
+        }
+        panel
+            .spawn(Node {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                ..default()
+            })
+            .with_children(|row| {
+                spawn_btn(
+                    row,
+                    "< Back",
+                    UiAction::TutorialPrev,
+                    Color::srgb(0.26, 0.28, 0.36),
+                    false,
+                );
+                spawn_btn(
+                    row,
+                    if app.show_deep_hint {
+                        "Hide Deeper Rule"
+                    } else {
+                        "Show Deeper Rule"
+                    },
+                    UiAction::TutorialToggleDeep,
+                    Color::srgb(0.24, 0.36, 0.54),
+                    false,
+                );
+                spawn_btn(
+                    row,
+                    if idx + 1 < TUTORIAL_STEPS.len() {
+                        "Next >"
+                    } else {
+                        "Start Playing!"
+                    },
+                    UiAction::TutorialNext,
+                    Color::srgb(0.20, 0.48, 0.28),
+                    true,
+                );
+                spawn_btn(
+                    row,
+                    "Skip Tutorial",
+                    UiAction::TutorialClose,
+                    Color::srgb(0.36, 0.24, 0.26),
+                    false,
+                );
+            });
+    });
+}
+
+/// Find a permanent id for a battlefield card id (host state or guest view).
+fn perm_id_for(app: &GameAppState, card_id: &str) -> u64 {
+    if app.match_mode == MatchMode::LanGuest {
+        return app
+            .lan
+            .guest_view
+            .as_ref()
+            .and_then(|v| v.permanents.iter().find(|p| p.card_id == card_id))
+            .map(|p| p.id)
+            .unwrap_or(0);
+    }
+    app.match_state
+        .as_ref()
+        .and_then(|st| st.permanents.iter().find(|p| p.card_id == card_id))
+        .map(|p| p.id)
+        .unwrap_or(0)
+}
+
+fn is_targeted(app: &GameAppState, pid: u64) -> bool {
+    pid != 0
+        && app
+            .picker
+            .as_ref()
+            .is_some_and(|pk| pk.options.iter().any(|o| o.permanent == Some(pid)))
 }
