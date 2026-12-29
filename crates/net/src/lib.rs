@@ -257,6 +257,9 @@ pub struct PlayerView {
     pub combat: CombatState,
     pub result: Option<GameResult>,
     pub last_seq: u64,
+    /// Engine-legal actions for the viewer. Empty unless the viewer has priority.
+    #[serde(default)]
+    pub legal_actions: Vec<Action>,
 }
 
 impl PlayerView {
@@ -286,7 +289,21 @@ impl PlayerView {
             combat: state.combat.clone(),
             result: state.result,
             last_seq: state.log.len() as u64,
+            legal_actions: Vec::new(),
         }
+    }
+
+    /// Build the viewer's projection together with that viewer's legal actions.
+    pub fn from_state_with_actions(
+        db: &fcg_core::card::CardDatabase,
+        state: &GameState,
+        viewer: PlayerId,
+    ) -> Self {
+        let mut view = Self::from_state(state, viewer);
+        if !state.is_over() && state.priority_player == viewer {
+            view.legal_actions = state.legal_actions(db);
+        }
+        view
     }
 }
 
