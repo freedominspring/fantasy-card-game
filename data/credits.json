@@ -1,0 +1,68 @@
+{
+  "studio_line": "By Melodium House",
+  "website_display": "MelodiumHouse.com",
+  "website_url": "https://MelodiumHouse.com",
+  "license_line": "MIT License — © 2026 Melodium House",
+  "sections": [
+    {
+      "heading": "Created & Published By",
+      "entries": [
+        {
+          "name": "Melodium House",
+          "role": "Design, Worldbuilding, Card Concepts & Publishing",
+          "url": "https://MelodiumHouse.com"
+        }
+      ]
+    },
+    {
+      "heading": "Open-Source Engine & Libraries",
+      "entries": [
+        {
+          "name": "Bevy Game Engine",
+          "role": "Cross-platform 2D/UI ECS renderer (MIT / Apache-2.0)",
+          "url": "https://bevyengine.org"
+        },
+        {
+          "name": "gilrs",
+          "role": "Cross-platform Gamepad / Xbox controller input (Apache-2.0 / MIT)",
+          "url": "https://gitlab.com/gilrs-project/gilrs"
+        },
+        {
+          "name": "serde & serde_json",
+          "role": "Card data & protocol serialization (MIT / Apache-2.0)",
+          "url": "https://serde.rs"
+        },
+        {
+          "name": "rand & rand_chacha",
+          "role": "Deterministic seeded shuffling & MCTS RNG (MIT / Apache-2.0)",
+          "url": "https://rust-random.github.io/book/"
+        },
+        {
+          "name": "sha2 & thiserror",
+          "role": "SHA-256 trade ledger, LAN handshakes & errors (MIT / Apache-2.0)",
+          "url": "https://github.com/RustCrypto/hashes"
+        }
+      ]
+    },
+    {
+      "heading": "Typography",
+      "entries": [
+        {
+          "name": "Cinzel & Alegreya",
+          "role": "Card frame & UI fonts (SIL Open Font License 1.1)",
+          "url": "https://scripts.sil.org/OFL"
+        }
+      ]
+    },
+    {
+      "heading": "Additional Credits",
+      "entries": [
+        {
+          "name": "Community Contributors & Playtesters",
+          "role": "Add future credits, artists, and tools here in data/credits.json",
+          "url": ""
+        }
+      ]
+    }
+  ]
+}

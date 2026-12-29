@@ -1,11 +1,63 @@
 [package]
 name = "fcg-client"
+description = "Cross-platform Bevy + gilrs graphical client for Fantasy Card Game by Melodium House"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "fcg_client"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+gui = ["dep:bevy"]
+
+[[bin]]
+name = "fantasy-card-game"
+path = "src/bin/fantasy-card-game.rs"
+required-features = ["gui"]
 
 [dependencies]
 fcg-core = { path = "../core" }
 fcg-ai = { path = "../ai" }
 fcg-progression = { path = "../progression" }
-fcg-net = { path = "../net" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dependencies.bevy]
+version = "0.15"
+optional = true
+default-features = false
+features = [
+    "bevy_asset",
+    "bevy_audio",
+    "bevy_color",
+    "bevy_core_pipeline",
+    "bevy_gilrs",
+    "bevy_render",
+    "bevy_sprite",
+    "bevy_state",
+    "bevy_text",
+    "bevy_ui",
+    "bevy_winit",
+    "default_font",
+    "multi_threaded",
+    "png",
+    "tonemapping_luts",
+    "wav",
+    "webp",
+]
+
+[target.'cfg(target_os = "linux")'.dependencies.bevy]
+version = "0.15"
+optional = true
+default-features = false
+features = ["x11"]
+
+[target.'cfg(target_os = "android")'.dependencies.bevy]
+version = "0.15"
+optional = true
+default-features = false
+features = ["android-native-activity"]
