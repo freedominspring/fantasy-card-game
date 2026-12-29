@@ -16,6 +16,8 @@
 //! - **Atomic Trading:** Two-phase commit (`TradePrepare` -> `TradeCommit` / `TradeAbort`)
 //!   ensuring no card copy is ever lost or duplicated on disconnect.
 
+pub mod transport;
+
 use fcg_core::state::{
     Action, ActionLogEntry, CombatState, EssencePool, GameResult, GameState, Permanent, Phase,
     PlayerId, StackItem, TimeOfDay,
