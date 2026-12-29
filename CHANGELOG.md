@@ -1,24 +1,21 @@
 # Changelog
 
-All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/) and [Conventional Commits](https://www.conventionalcommits.org/).
+All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [v0.2.0] - 2026-12-28
-
+## [0.3.0] - 2026-12-28
 ### Added
-- `fcg-progression` crate:
-  - 14-card 30-minute booster pack engine with exact slot odds, 2-pack Renowned+ & 19-pack Crown pity timers, near-exhaustion preference for cards with < 3 owned copies, empty-tier rollover, and full-set exhaustion bonus XP/shards.
-  - Per-device mint & ownership supply cap enforcement (102,944 non-basic copies per 1,000-card set, unlimited Basic Lands, independent per-set 10-year clocks) verified by a full card-by-card 10-year supply simulation test (~10.0 years at 1 hr/day).
-  - Monotonic `ActivePlayTimer` with 90s idle prompt, 120s pause, and pre-round-3 concede forfeiture.
-  - 5-chapter campaign (Prologue + Chapters 1–5) & XP/level curve (levels 1–30 requiring `200 + 50 * (L - 1)` XP; post-30 cosmetic shard milestones).
-  - Atomic two-phase-commit `TradeSession` and append-only SHA-256 hash-chained `TradeLedger` with serial-number duplicate protection and mint-cap isolation.
-- `fcg-net` crate:
-  - Offline LAN peer-to-peer protocol types: `DiscoveryBeacon` (mDNS / UDP broadcast), 6-digit pairing, SHA-256 deck & rules commitments, hidden-information-safe `PlayerView`, host-authoritative `NetMessage` envelopes, 2-minute reconnect support, and 2PC trade messages with JSON roundtrip tests.
+- **MTG Arena-inspired engine UX API (`fcg-core/src/ux.rs`):** Auto-tap mana solver preview + `Action::UndoManaTap`, highlight queries (`playable_hand_indices`, `valid_targets_for_hand_card`, `legal_attackers`, `legal_blockers_for_attacker`), smart auto-pass with `PhaseStops` + `full_control`, bulk `Action::AttackWithAll` / `Action::NoBlocks`, `TurnTimerConfig`/`TurnTimerState` rope hook, and structured `GameEvent` animation stream.
+- **Determinized MCTS AI (`fcg-ai`):** Information Set MCTS (`mcts.rs`), rich board/hand/Crystal/lethal evaluator (`eval.rs`), Easy/Normal/Hard difficulties, 6-chapter campaign opponent deck-builder (`campaign_decks.rs`), and CLI benchmarks (`mcts-bench`, `balance`, `starter-balance`). Hard MCTS achieves **85.0% win rate** (17–3) vs. Easy Heuristic in mirror matches.
+- **Randomized Fresh-Install Starter Decks (`fcg-progression/src/starter.rs`):** Per-install seeded 40-card 1–2 faction starter deck generator (17 matching basics, ≥15 Soldiers, ≥2 removal/interaction, no Crown, `[24.0, 36.0]` power band, minted from device supply) verified across **10,000** generated decks.
+- **Windows & Android Client Layer (`fcg-client`):** Unified Touch + Xbox/Android/Windows XInput Gamepad + Mouse & Keyboard `InputRouter` with generic glyphs, hot-plugging, and remapping; 4 responsive layout profiles (`PortraitPhone`, `LandscapePhone`, `AndroidTv` with 5% safe-area, `DesktopWindow`); and `#[cfg]`-gated `platform.rs`.
+- **CI & Contributor Documentation:** `.github/workflows/release.yml`, `scripts/ci-check.sh`, `CONTRIBUTING.md`, and full `docs/` suite (`ONBOARDING`, `DESIGN`, `RULES`, `ARCHITECTURE`, `ART_STYLE`, `CONTROLS`, `PARITY`, `DECISIONS`, `ROADMAP`, `GLOSSARY`).
 
-## [v0.1.0] - 2026-12-28
-
+## [0.2.0] - 2026-12-28
 ### Added
-- Cargo workspace scaffold (`fcg-core`, `fcg-progression`, `fcg-ai`, `fcg-net`, `fcg-client`, `fcg-cli`), `.gitignore`, and Git LFS tracking (`.gitattributes`).
-- Complete 1,000-card JSON loader (`CardDatabase`) and structured, data-driven `CardAbilities` compiler achieving **100% clause coverage across all 1,000 cards** with zero ignored text.
-- Authoritative `fcg-core` rules engine: Essence pool & tapping, 1 Land/turn, Soldiers, Spells (Deeds & Replies with LIFO stack & auto-pass), Relics & Gear Equip (max 2 Gear/Soldier), two-step combat with all 12 keywords, Twilight's survival replacement effect, Day/Night switching, Round 15+ fatigue, deterministic SplitMix64 RNG, and serializable action log.
-- Strict rules-enforcement test suite rejecting illegal timing, mana, tapping, summoning sickness, Legend duplicates, Equip limits, and invalid blocks.
-- Initial heuristic opponent and `fcg-cli` seeded AI vs. AI duel runner.
+- **Progression & 10-Year Economy (`fcg-progression`):** 14-card 30-min boosters, 2-pack Renowned+ & 19-pack Crown pity timers, <3 owned preference, empty-tier rollover, full-set exhaustion rewards, monotonic anti-idle `ActivePlayTimer`, 5-chapter campaign + XP/levels 1–30+, and verified 10-year supply simulation (10.01 years at 1 hr/day).
+- **Atomic Trading & LAN P2P (`fcg-net`):** 2PC `TradeSession` + SHA-256 hash-chained `TradeLedger`, LAN `DiscoveryBeacon`, 6-digit pairing, hidden-info-safe `PlayerView`, and deterministic Windows/Android cross-play parity test.
+
+## [0.1.0] - 2026-12-28
+### Added
+- **Core Rules Engine (`fcg-core`):** Authoritative turn/stack/two-step combat engine, all 12 keywords, Crystal (`Store N`, `Amplified:`) & Faerie mechanics, and 100%-coverage `rules_parser` compiling all 1,000 cards with zero ignored text.
+- **Developer CLI (`fcg-cli`):** Initial seeded duel runner.
