@@ -1,0 +1,13 @@
+[package]
+name = "fcg-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fcg-core = { path = "../core" }
+fcg-progression = { path = "../progression" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

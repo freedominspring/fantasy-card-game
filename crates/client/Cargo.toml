@@ -1,0 +1,11 @@
+[package]
+name = "fcg-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fcg-core = { path = "../core" }
+fcg-ai = { path = "../ai" }
+fcg-progression = { path = "../progression" }
+fcg-net = { path = "../net" }

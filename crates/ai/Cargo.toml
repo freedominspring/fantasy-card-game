@@ -1,0 +1,9 @@
+[package]
+name = "fcg-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fcg-core = { path = "../core" }
+serde.workspace = true
