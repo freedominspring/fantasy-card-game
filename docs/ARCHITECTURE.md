@@ -49,3 +49,9 @@
 - `verify_peer_version(local, remote)` checks all four fields and returns `Err(VersionMismatch)` listing every mismatched field plus a formatted user message pointing to `RELEASES_URL`.
 - `validate_pairing_hello(host_version, msg)` gates incoming TCP pairing and emits `NetMessage::VersionMismatchRejected` before deck commitment or trade preparation.
 - `evaluate_discovered_peer(local, beacon)` classifies discovered peers into compatible or greyed-out rows with `version_label` for the lobby UI.
+
+## Graphical Client, Animations, Procedural Audio & Match Stats (`v0.5.0`)
+- **`fcg-core/src/stats.rs`:** Pure `MatchStats::compute` derives full post-match stats (including turn-by-turn `life_graph`, `cards_played_by_type`, `mvp_card`, XP/level-up, and booster-timer progress) directly from `GameState::log` and `GameState::event_history`.
+- **`fcg-client/src/anim.rs` & `audio.rs`:** Exhaustive `event_to_animation` and `event_to_sfx` functions cover every `GameEvent` variant (verified by `every_game_event_variant_has_animation_and_sfx`). `SfxBank` synthesizes PCM/WAV procedurally from `data/sfx.json` at runtime so zero audio binaries enter Git.
+- **`fcg-client/src/credits.rs` & `data/credits.json`:** Single editable credits & open-source attribution data file; opens `https://MelodiumHouse.com` in browser on Windows/Android and displays text-only on Android TV.
+- **`fcg-client/src/bin/fantasy-card-game.rs`:** Bevy 0.15 + `gilrs` binary (`--features gui`) supporting `--portrait`, `--tv`, and headless `--smoke-test`.

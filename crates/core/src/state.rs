@@ -384,9 +384,17 @@ pub struct GameState {
     pub pending_mana_taps: Vec<ManaTapUndo>,
     /// Structured animation event stream drained by the graphical client.
     pub events: Vec<GameEvent>,
+    /// Complete append-only event history for post-match `MatchStats` computation.
+    pub event_history: Vec<GameEvent>,
 }
 
 impl GameState {
+    /// Record a `GameEvent` into both the live animation queue and the full match history.
+    pub fn emit_event(&mut self, ev: GameEvent) {
+        self.event_history.push(ev.clone());
+        self.events.push(ev);
+    }
+
     pub fn player(&self, id: PlayerId) -> &PlayerState {
         &self.players[id.index()]
     }

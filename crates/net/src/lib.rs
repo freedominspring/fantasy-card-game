@@ -148,6 +148,7 @@ impl std::error::Error for VersionMismatch {}
 
 /// Verify that two LAN peers share the exact same game semver, protocol version,
 /// card-data SHA-256, and rules-engine build hash. Refuses to start a match or trade if any differ.
+#[allow(clippy::result_large_err)]
 pub fn verify_peer_version(
     local: &VersionIdentity,
     remote: &VersionIdentity,
@@ -370,6 +371,7 @@ pub enum NetMessage {
 
 /// Host-side handshake gate: validates a guest's `PairingHello` before any
 /// deck commitment or trade can begin.
+#[allow(clippy::result_large_err)]
 pub fn validate_pairing_hello(
     host_version: &VersionIdentity,
     msg: &NetMessage,

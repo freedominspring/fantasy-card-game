@@ -11,6 +11,7 @@ pub mod engine;
 pub mod rng;
 pub mod rules_parser;
 pub mod state;
+pub mod stats;
 pub mod ux;
 
 #[cfg(test)]

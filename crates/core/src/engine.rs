@@ -56,6 +56,7 @@ impl GameState {
             log: Vec::new(),
             pending_mana_taps: Vec::new(),
             events: Vec::new(),
+            event_history: Vec::new(),
         };
 
         // Draw opening 6-card hands.
@@ -146,17 +147,16 @@ impl GameState {
                             subtype,
                             atk: da,
                             hp: dh,
-                        } => {
-                            if (self.time_of_day == TimeOfDay::Night || self.night_forced_until_eot)
-                                && self.active_player == perm.controller
-                                && perm
-                                    .subtypes
-                                    .iter()
-                                    .any(|s| s.eq_ignore_ascii_case(subtype))
-                            {
-                                atk += da;
-                                hp += dh;
-                            }
+                        } if (self.time_of_day == TimeOfDay::Night
+                            || self.night_forced_until_eot)
+                            && self.active_player == perm.controller
+                            && perm
+                                .subtypes
+                                .iter()
+                                .any(|s| s.eq_ignore_ascii_case(subtype)) =>
+                        {
+                            atk += da;
+                            hp += dh;
                         }
                         _ => {}
                     }
@@ -188,10 +188,10 @@ impl GameState {
                             return true;
                         }
                     }
-                    StaticModifier::VanguardWhileBlocking if kw == Keyword::Vanguard => {
-                        if self.is_blocking(perm.id) {
-                            return true;
-                        }
+                    StaticModifier::VanguardWhileBlocking
+                        if kw == Keyword::Vanguard && self.is_blocking(perm.id) =>
+                    {
+                        return true;
                     }
                     _ => {}
                 }
