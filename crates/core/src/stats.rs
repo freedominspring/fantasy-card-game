@@ -70,6 +70,9 @@ pub struct MatchStats {
     pub cards_played_by_type: BTreeMap<CardType, u32>,
     pub soldiers_lost: u32,
     pub soldiers_destroyed: u32,
+    /// Number of individual blockers this player declared.
+    #[serde(default)]
+    pub soldiers_blocked: u32,
     pub spells_cast: u32,
     pub crystals_stored: u32,
     pub crystals_spent: u32,
@@ -114,14 +117,17 @@ impl MatchStats {
         }
 
         let mut spells_cast = 0u32;
-        let crystals_spent_from_log = 0u32;
+        let mut soldiers_blocked = 0u32;
 
-        // Inspect action log for played cards and crystal spend
+        // Count casts once, even if a spell resolves or is countered later.
         for entry in &state.log {
             if entry.actor != local_player {
                 continue;
             }
             match &entry.action {
+                Action::DeclareBlockers { assignments } => {
+                    soldiers_blocked += assignments.len() as u32
+                }
                 Action::PlayLand { .. } => {
                     *cards_played_by_type.entry(CardType::Land).or_insert(0) += 1;
                 }
@@ -139,7 +145,7 @@ impl MatchStats {
             }
         }
 
-        // Inspect event history for damage, life graph, crystals, deaths, and casts
+        // Inspect event history for damage, life graph, crystals, and deaths
         let mut damage_dealt = 0u32;
         let mut damage_taken = 0u32;
         let mut largest_hit = 0u32;
@@ -171,43 +177,36 @@ impl MatchStats {
                     }
                 }
                 GameEvent::LifeChanged {
-                    player,
-                    delta,
-                    new_life,
+                    player, new_life, ..
                 } => {
                     if *player == local_player {
                         my_life = *new_life;
-                        if *delta < 0 {
-                            damage_taken += (-*delta) as u32;
-                        }
                     } else {
                         opp_life = *new_life;
-                        if *delta < 0 {
-                            let d = (-*delta) as u32;
-                            damage_dealt += d;
-                            largest_hit = largest_hit.max(d);
-                        }
                     }
+                }
+                GameEvent::DamageDealt {
+                    target_player: Some(player),
+                    amount,
+                    ..
+                } if *player == local_player => {
+                    damage_taken += *amount;
                 }
                 GameEvent::DamageAttributed {
                     source_player,
                     source_card_id,
+                    target_player,
                     amount,
                     ..
-                } if *source_player == local_player => {
-                    *damage_by_card.entry(source_card_id.clone()).or_insert(0) += *amount;
-                    largest_hit = largest_hit.max(*amount);
-                }
-                GameEvent::StackResolved {
-                    controller,
-                    card_id,
-                } if *controller == local_player => {
-                    if let Some(def) = db.get(card_id) {
-                        *cards_played_by_type.entry(def.card_type).or_insert(0) += 1;
-                        if def.card_type == CardType::Spell {
-                            spells_cast += 1;
-                        }
+                } if *source_player == local_player && *target_player != Some(local_player) => {
+                    if *target_player == Some(opp) {
+                        damage_dealt += *amount;
                     }
+                    // Tokens have no card identity. Still count their damage and largest hit.
+                    if !source_card_id.is_empty() {
+                        *damage_by_card.entry(source_card_id.clone()).or_insert(0) += *amount;
+                    }
+                    largest_hit = largest_hit.max(*amount);
                 }
                 GameEvent::PermanentDestroyed {
                     owner,
@@ -239,36 +238,7 @@ impl MatchStats {
             opp_life: final_opp,
         });
 
-        // Fallbacks when matches finish quickly or damage came from unattributed combat
-        if crystals_spent == 0 {
-            crystals_spent = crystals_spent_from_log;
-        }
-        if soldiers_lost == 0 {
-            soldiers_lost = state
-                .player(local_player)
-                .discard
-                .iter()
-                .filter(|id| {
-                    db.get(id)
-                        .map(|c| c.card_type == CardType::Soldier)
-                        .unwrap_or(false)
-                })
-                .count() as u32;
-        }
-        if soldiers_destroyed == 0 {
-            soldiers_destroyed = state
-                .player(opp)
-                .discard
-                .iter()
-                .filter(|id| {
-                    db.get(id)
-                        .map(|c| c.card_type == CardType::Soldier)
-                        .unwrap_or(false)
-                })
-                .count() as u32;
-        }
-
-        // MVP card: highest damage dealt by local player's card; fallback to highest-attack permanent controlled
+        // Only credit recorded hits, never infer damage or deaths from final zones.
         let mvp_card = damage_by_card
             .into_iter()
             .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
@@ -282,29 +252,9 @@ impl MatchStats {
                     name,
                     damage_dealt: dmg,
                 }
-            })
-            .or_else(|| {
-                state
-                    .permanents
-                    .iter()
-                    .filter(|p| p.controller == local_player && p.card_type == CardType::Soldier)
-                    .max_by_key(|p| state.effective_stats(db, p.id).0)
-                    .map(|p| MvpCard {
-                        card_id: p.card_id.clone(),
-                        name: p.name.clone(),
-                        damage_dealt: damage_dealt
-                            .min(state.effective_stats(db, p.id).0.max(0) as u32),
-                    })
             });
 
-        let booster_progress_pct = if prog.booster_target_secs == 0 {
-            100.0
-        } else {
-            ((prog.booster_timer_secs as f32 / prog.booster_target_secs as f32) * 100.0)
-                .clamp(0.0, 100.0)
-        };
-
-        Self {
+        let mut stats = Self {
             outcome,
             duration_secs,
             turns_played: state.turn_number,
@@ -315,21 +265,42 @@ impl MatchStats {
             cards_played_by_type,
             soldiers_lost,
             soldiers_destroyed,
+            soldiers_blocked,
             spells_cast,
             crystals_stored,
             crystals_spent,
             largest_hit,
             mvp_card,
-            xp_earned: prog.xp_earned,
-            level_before: prog.level_before,
-            level_after: prog.level_after,
-            xp_in_level: prog.xp_in_level,
-            xp_for_next_level: prog.xp_for_next_level,
-            leveled_up: prog.level_after > prog.level_before,
-            booster_timer_secs: prog.booster_timer_secs,
-            booster_target_secs: prog.booster_target_secs,
-            booster_progress_pct,
-        }
+            xp_earned: 0,
+            level_before: 0,
+            level_after: 0,
+            xp_in_level: 0,
+            xp_for_next_level: 0,
+            leveled_up: false,
+            booster_timer_secs: 0,
+            booster_target_secs: 0,
+            booster_progress_pct: 0.0,
+        };
+        stats.apply_progression(prog);
+        stats
+    }
+
+    /// Use this device's progression when displaying a match summary from a LAN host.
+    pub fn apply_progression(&mut self, prog: ProgressionSnapshot) {
+        self.xp_earned = prog.xp_earned;
+        self.level_before = prog.level_before;
+        self.level_after = prog.level_after;
+        self.xp_in_level = prog.xp_in_level;
+        self.xp_for_next_level = prog.xp_for_next_level;
+        self.leveled_up = prog.level_after > prog.level_before;
+        self.booster_timer_secs = prog.booster_timer_secs;
+        self.booster_target_secs = prog.booster_target_secs;
+        self.booster_progress_pct = if prog.booster_target_secs == 0 {
+            100.0
+        } else {
+            ((prog.booster_timer_secs as f32 / prog.booster_target_secs as f32) * 100.0)
+                .clamp(0.0, 100.0)
+        };
     }
 }
 
@@ -347,26 +318,14 @@ mod tests {
         let d1 = build_starter_deck(&db, Faction::Verdant);
         let mut state = GameState::new(&db, d0, d1, 2026).unwrap();
 
+        state.store_crystals(&db, PlayerId::P0, 2);
+
         // Play out a full deterministic match using last legal action
         while !state.is_over() && state.log.len() < 400 {
             let act = state.legal_actions(&db).into_iter().last().unwrap();
             state.apply_action(&db, act).unwrap();
+            state.drain_events();
         }
-
-        // Also inject a CrystalStored + DamageAttributed sample to verify attribution tracking
-        state.event_history.push(GameEvent::CrystalStored {
-            player: PlayerId::P0,
-            amount: 2,
-            new_total: 2,
-        });
-        state.event_history.push(GameEvent::DamageAttributed {
-            source_player: PlayerId::P0,
-            source_card_id: "0001".into(),
-            target_player: Some(PlayerId::P1),
-            target_permanent: None,
-            amount: 5,
-            is_combat: true,
-        });
 
         let prog = ProgressionSnapshot {
             xp_earned: 150,
@@ -381,13 +340,33 @@ mod tests {
         let stats = MatchStats::compute(&db, &state, PlayerId::P0, 185, prog);
         assert_eq!(stats.duration_secs, 185);
         assert!(stats.turns_played >= 1);
-        assert!(stats.life_graph.len() >= 2);
+        assert_eq!(stats.life_graph.len(), state.turn_number as usize + 1);
         assert_eq!(stats.crystals_stored, 2);
-        assert!(stats.largest_hit >= 5);
-        assert_eq!(stats.mvp_card.as_ref().unwrap().card_id, "0001");
+        let mvp = stats.mvp_card.as_ref().unwrap();
+        assert!(stats.largest_hit > 0);
+        assert!(mvp.damage_dealt >= stats.largest_hit);
+        assert_eq!(mvp.name, db.get(&mvp.card_id).unwrap().name);
         assert!(stats.leveled_up);
         assert!((stats.booster_progress_pct - 50.0).abs() < 0.01);
         assert!(stats.cards_played_by_type.contains_key(&CardType::Land));
         assert!(stats.cards_played_by_type.contains_key(&CardType::Soldier));
+
+        let mut wire = serde_json::to_value(&stats).unwrap();
+        wire.as_object_mut().unwrap().remove("soldiers_blocked");
+        let mut local: MatchStats = serde_json::from_value(wire).unwrap();
+        assert_eq!(local.soldiers_blocked, 0);
+        local.apply_progression(ProgressionSnapshot {
+            xp_earned: 75,
+            level_before: 5,
+            level_after: 5,
+            booster_timer_secs: 1900,
+            ..prog
+        });
+        assert_eq!(local.xp_earned, 75);
+        assert_eq!(local.level_after, 5);
+        assert!(!local.leveled_up);
+        assert_eq!(local.booster_progress_pct, 100.0);
+        assert_eq!(local.life_graph, stats.life_graph);
+        assert_eq!(local.mvp_card, stats.mvp_card);
     }
 }

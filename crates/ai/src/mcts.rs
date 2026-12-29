@@ -170,6 +170,13 @@ pub fn choose_action(
     config: MctsConfig,
     rng: &mut GameRng,
 ) -> Action {
+    // Rollouts evaluate only the board. Drop logs once at the root so every
+    // simulated move avoids cloning a whole match and its private draw events.
+    let mut root = state.clone();
+    root.log.clear();
+    root.events.clear();
+    root.event_history.clear();
+    let state = &root;
     let legal = state.legal_actions(db);
     if legal.len() <= 1 {
         return legal.into_iter().next().unwrap_or(Action::PassPriority);

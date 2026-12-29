@@ -234,6 +234,8 @@ pub struct CardDef {
     pub factions: Vec<Faction>,
     pub card_type: CardType,
     pub subtypes: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub spell_kind: Option<SpellKind>,
     pub relic_kind: Option<RelicKind>,
     pub rarity: Rarity,
@@ -321,6 +323,8 @@ struct RawCard {
     #[serde(rename = "type")]
     pub card_type: CardType,
     pub subtypes: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub rarity: Rarity,
     pub cost: Option<RawCost>,
     pub attack: Option<i32>,
@@ -426,6 +430,7 @@ impl CardDatabase {
                 factions,
                 card_type: rc.card_type,
                 subtypes: rc.subtypes,
+                tags: rc.tags,
                 spell_kind,
                 relic_kind,
                 rarity: rc.rarity,
