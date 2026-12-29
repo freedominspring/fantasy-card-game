@@ -55,3 +55,9 @@
 - **`fcg-client/src/anim.rs` & `audio.rs`:** Exhaustive `event_to_animation` and `event_to_sfx` functions cover every `GameEvent` variant (verified by `every_game_event_variant_has_animation_and_sfx`). `SfxBank` synthesizes PCM/WAV procedurally from `data/sfx.json` at runtime so zero audio binaries enter Git.
 - **`fcg-client/src/credits.rs` & `data/credits.json`:** Single editable credits & open-source attribution data file; opens `https://MelodiumHouse.com` in browser on Windows/Android and displays text-only on Android TV.
 - **`fcg-client/src/bin/fantasy-card-game.rs`:** Bevy 0.15 + `gilrs` binary (`--features gui`) supporting `--portrait`, `--tv`, and headless `--smoke-test`.
+
+### v0.6.0 Additions
+- `crates/net/src/transport.rs`: Stdlib non-blocking UDP discovery (`41900`) & TCP P2P framing (`41901`).
+- `crates/client/src/profile.rs`: Persistent local `PlayerProfile` (first-install randomized starter deck, collection, supply caps, 30-min booster timer, campaign XP/levels, deck builder, trade ledger).
+- `crates/client/src/lan_session.rs`: Non-blocking Bevy LAN session & atomic trade controller.
+- `scripts/package_release.sh`: Rebuilds Windows x64 zip and Android arm64 APK bundling finished card art as release assets only (never committed to Git).
