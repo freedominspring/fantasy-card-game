@@ -705,11 +705,11 @@ export default function App() {
 
       <Section heading="Technology and source control" id="tech">
         <Table columns={["Area","Recommendation"]} rows={[
-          ["Engine","Implement the game in Rust, keeping the source in Tim's private Git repository. Keep the rules engine separate from the interface so it can run single-player, host local matches, and run balance simulations."],
+          ["Engine","Implement the game in Rust, keeping the source in Tim's public Git repository. Keep the rules engine separate from the interface so it can run single-player, host local matches, and run balance simulations."],
           ["Rules fidelity","The engine must execute every card exactly as its written rules say and reject illegal moves. Fail the build if any of the 1,000 cards is not fully implemented."],
           ["AI","The AI looks ahead by simulating possible plays before choosing a move. Provide easy, normal, and hard settings, keep hard mode responsive on a phone, and verify improvement through win-rate tests against a basic AI."],
           ["Networking & storage","Small Kotlin Android plugin for NSD + Wi-Fi Direct; local SQLite with transactional saves; Android Keystore for device signing keys."],
-          ["Git & LFS","Private Git repo with Git LFS for art/audio, strict .gitignore for builds/APKs/caches, Conventional Commits, short-lived feature/content branches, and annotated SemVer tags (v0.1.0, v1.0.0) so any version can be rolled back cleanly."]
+          ["Git & LFS","Public Git repo with Git LFS for art/audio, strict .gitignore for builds/APKs/caches, Conventional Commits, short-lived feature/content branches, and annotated SemVer tags (v0.1.0, v1.0.0) so any version can be rolled back cleanly."]
         ]} />
         <CodeBlock language="text">{GIT_CONFIG}</CodeBlock>
         <CodeBlock language="bash">{ROLLBACK_COMMANDS}</CodeBlock>

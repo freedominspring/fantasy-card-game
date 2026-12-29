@@ -42,3 +42,13 @@ This document is the exact rules specification enforced by `crates/core/src/engi
 3. **Evasion stacking:** A `Skyborne` + `Nimble` attacker requires a blocker that satisfies *both* constraints (e.g., `Skyborne`/`Lookout` with Attack ≤ 3).
 4. **Gear limit:** Attempting to Equip a 3rd Gear onto a Soldier is rejected cleanly by the engine (max 2 Gear/Soldier).
 5. **Starter deck supply:** The 23 non-basic cards in a fresh-install randomized starter deck are minted from the device's per-card `mint_cap` so total device supply never exceeds the 10-year cap.
+
+## LAN Multiplayer Version Parity Rule
+- Both players in a LAN duel or card trade **must run the exact same game version**.
+- Before deck commitment or trade locking, both devices exchange a `VersionIdentity` containing:
+  1. `game_semver` (e.g., `0.4.0`)
+  2. `protocol_version`
+  3. `card_data_sha256` (canonical SHA-256 of `data/cards.json`)
+  4. `rules_engine_hash` (deterministic build fingerprint of `fcg-core` + protocol)
+- If any field differs, the match or trade is refused with a clear message on both devices (`Version mismatch: you have vX, opponent has vY — both players need the same version`) and a link to the GitHub Releases page.
+- Discovery lists continue to display peers on other versions, greyed out with their version label.

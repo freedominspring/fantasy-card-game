@@ -43,3 +43,9 @@
   - Declare `android.software.leanback` (`required="false"`) + `LEANBACK_LAUNCHER` intent filter and TV banner for Android TV.
   - Declare `android.hardware.touchscreen` (`required="false"`) and `android.hardware.gamepad` (`required="false"`) so phones, tablets, TVs, and controller-only setups can all install.
   - Set `android:screenOrientation="fullSensor"` and handle `orientation|screenSize|keyboardHidden` config changes seamlessly.
+
+## LAN Version Handshake (`fcg-net`)
+- `VersionIdentity::current(cards_json)` builds the four-field fingerprint embedded in every `DiscoveryBeacon` and `NetMessage::PairingHello`.
+- `verify_peer_version(local, remote)` checks all four fields and returns `Err(VersionMismatch)` listing every mismatched field plus a formatted user message pointing to `RELEASES_URL`.
+- `validate_pairing_hello(host_version, msg)` gates incoming TCP pairing and emits `NetMessage::VersionMismatchRejected` before deck commitment or trade preparation.
+- `evaluate_discovered_peer(local, beacon)` classifies discovered peers into compatible or greyed-out rows with `version_label` for the lobby UI.
