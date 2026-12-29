@@ -1,0 +1,294 @@
+//! Determinized Monte Carlo Tree Search (Information Set MCTS) AI opponent.
+//!
+//! Because card games have hidden information (the opponent's hand and both decks),
+//! standard MCTS would cheat if it read the real hidden cards. Instead, before each
+//! rollout we **determinize**: we pool the opponent's unseen hand + deck cards and
+//! shuffle them with a fresh RNG seed, then run UCB1 tree selection + guided rollout
+//! + board evaluation cutoff, accumulating statistics over the root legal actions.
+
+use crate::eval::{eval_to_win_prob, evaluate_state};
+use fcg_core::card::CardDatabase;
+use fcg_core::rng::GameRng;
+use fcg_core::state::{Action, GameResult, GameState, PlayerId};
+use std::time::{Duration, Instant};
+
+/// AI difficulty levels with phone-friendly per-move budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Difficulty {
+    /// Fast 1-ply heuristic opponent (0ms search overhead).
+    Easy,
+    /// Determinized MCTS with moderate search (~80 iterations, 120ms budget).
+    Normal,
+    /// Deep Determinized MCTS (~240 iterations, 350ms phone-friendly budget).
+    Hard,
+}
+
+/// Configuration controlling MCTS search depth, iterations, and wall-clock time budget.
+#[derive(Debug, Clone, Copy)]
+pub struct MctsConfig {
+    pub difficulty: Difficulty,
+    pub max_iterations: usize,
+    pub rollout_depth: usize,
+    pub time_budget_ms: Option<u64>,
+    pub exploration_c: f64,
+}
+
+impl MctsConfig {
+    pub fn for_difficulty(difficulty: Difficulty) -> Self {
+        match difficulty {
+            Difficulty::Easy => Self {
+                difficulty,
+                max_iterations: 0,
+                rollout_depth: 0,
+                time_budget_ms: None,
+                exploration_c: 1.414,
+            },
+            Difficulty::Normal => Self {
+                difficulty,
+                max_iterations: 80,
+                rollout_depth: 8,
+                time_budget_ms: Some(120),
+                exploration_c: 1.414,
+            },
+            Difficulty::Hard => Self {
+                difficulty,
+                max_iterations: 220,
+                rollout_depth: 12,
+                time_budget_ms: Some(350),
+                exploration_c: 1.414,
+            },
+        }
+    }
+
+    /// Deterministic iteration-capped config (no wall-clock jitter) for reproducible tests.
+    pub fn deterministic(difficulty: Difficulty, iterations: usize, rollout_depth: usize) -> Self {
+        Self {
+            difficulty,
+            max_iterations: iterations,
+            rollout_depth,
+            time_budget_ms: None,
+            exploration_c: 1.414,
+        }
+    }
+}
+
+/// Fast 1-ply heuristic policy (used by `Difficulty::Easy` and as the smart rollout policy).
+pub fn choose_heuristic_action(db: &CardDatabase, state: &GameState) -> Action {
+    let legal = state.legal_actions(db);
+    if legal.len() <= 1 {
+        return legal.into_iter().next().unwrap_or(Action::PassPriority);
+    }
+
+    let actor = state.priority_player;
+    let mut best_action = legal[0].clone();
+    let mut best_score = f64::NEG_INFINITY;
+
+    for act in legal {
+        let mut sim = state.clone();
+        if sim.apply_action(db, act.clone()).is_ok() {
+            let mut score = evaluate_state(db, &sim, actor);
+            match act {
+                Action::PlayLand { .. } => score += 3.5,
+                Action::PlaySoldier { .. } => score += 1.2,
+                Action::EquipGear { .. } => score += 0.3,
+                Action::PassPriority => score -= 0.15,
+                _ => {}
+            }
+            if score > best_score {
+                best_score = score;
+                best_action = act;
+            }
+        }
+    }
+
+    best_action
+}
+
+/// Fast epsilon-greedy rollout policy: 75% picks a top-scoring move, 25% explores.
+fn choose_rollout_action(db: &CardDatabase, state: &GameState, rng: &mut GameRng) -> Action {
+    let legal = state.legal_actions(db);
+    if legal.len() <= 1 {
+        return legal.into_iter().next().unwrap_or(Action::PassPriority);
+    }
+    if rng.next_f64() < 0.25 {
+        let idx = rng.gen_range(legal.len());
+        return legal[idx].clone();
+    }
+    // Evaluate up to 6 sampled candidate actions for fast, smart rollouts
+    let actor = state.priority_player;
+    let mut best = legal[0].clone();
+    let mut best_score = f64::NEG_INFINITY;
+    let step = (legal.len() / 6).max(1);
+    for act in legal.iter().step_by(step) {
+        let mut sim = state.clone();
+        if sim.apply_action(db, act.clone()).is_ok() {
+            let sc = evaluate_state(db, &sim, actor);
+            if sc > best_score {
+                best_score = sc;
+                best = act.clone();
+            }
+        }
+    }
+    best
+}
+
+/// Determinize hidden information from `viewer`'s perspective:
+/// shuffles the opponent's hidden hand and deck together, and shuffles `viewer`'s own deck,
+/// so MCTS rollouts never peek at true hidden card order or opponent hand contents.
+pub fn determinize(state: &GameState, viewer: PlayerId, rng: &mut GameRng) -> GameState {
+    let mut det = state.clone();
+    let opp = viewer.opponent();
+
+    // Pool opponent's hidden hand + deck, shuffle, and re-deal same hand size
+    let opp_hand_len = det.player(opp).hand.len();
+    let mut hidden_pool = Vec::with_capacity(opp_hand_len + det.player(opp).deck.len());
+    hidden_pool.append(&mut det.player_mut(opp).hand);
+    hidden_pool.append(&mut det.player_mut(opp).deck);
+    rng.shuffle(&mut hidden_pool);
+    det.player_mut(opp).hand = hidden_pool.drain(..opp_hand_len).collect();
+    det.player_mut(opp).deck = hidden_pool;
+
+    // Shuffle viewer's own unseen deck order
+    rng.shuffle(&mut det.player_mut(viewer).deck);
+    // Give the determinized rollout a fresh RNG seed
+    det.rng = GameRng::new(rng.next_u64());
+    det
+}
+
+struct RootArm {
+    action: Action,
+    visits: u32,
+    total_value: f64,
+    prior: f64,
+}
+
+/// Choose the best action for `state.priority_player` using Determinized MCTS
+/// (or fast heuristic for `Difficulty::Easy`).
+pub fn choose_action(
+    db: &CardDatabase,
+    state: &GameState,
+    config: MctsConfig,
+    rng: &mut GameRng,
+) -> Action {
+    let legal = state.legal_actions(db);
+    if legal.len() <= 1 {
+        return legal.into_iter().next().unwrap_or(Action::PassPriority);
+    }
+    if config.difficulty == Difficulty::Easy || config.max_iterations == 0 {
+        return choose_heuristic_action(db, state);
+    }
+
+    let actor = state.priority_player;
+
+    // Initialize root arms with heuristic priors (PUCT-style warm start)
+    let mut arms: Vec<RootArm> = legal
+        .into_iter()
+        .map(|act| {
+            let mut sim = state.clone();
+            let prior = if sim.apply_action(db, act.clone()).is_ok() {
+                eval_to_win_prob(evaluate_state(db, &sim, actor))
+            } else {
+                0.0
+            };
+            RootArm {
+                action: act,
+                visits: 0,
+                total_value: 0.0,
+                prior,
+            }
+        })
+        .collect();
+
+    let deadline = config
+        .time_budget_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut total_visits = 0u32;
+
+    for iter in 0..config.max_iterations {
+        if let Some(dl) = deadline {
+            if iter >= arms.len() && Instant::now() >= dl {
+                break;
+            }
+        }
+
+        // 1. Selection (UCB1 + prior bonus over root arms)
+        let chosen_idx = if iter < arms.len() {
+            iter
+        } else {
+            let ln_total = (total_visits.max(1) as f64).ln();
+            arms.iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    let ua = ucb_score(a, ln_total, config.exploration_c);
+                    let ub = ucb_score(b, ln_total, config.exploration_c);
+                    ua.partial_cmp(&ub).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        // 2. Determinize hidden info & apply root action
+        let mut sim = determinize(state, actor, rng);
+        if sim
+            .apply_action(db, arms[chosen_idx].action.clone())
+            .is_err()
+        {
+            arms[chosen_idx].visits += 1;
+            total_visits += 1;
+            continue;
+        }
+
+        // 3. Guided rollout for `rollout_depth` plies
+        for _ in 0..config.rollout_depth {
+            if sim.is_over() {
+                break;
+            }
+            let next_act = choose_rollout_action(db, &sim, rng);
+            if sim.apply_action(db, next_act).is_err() {
+                break;
+            }
+        }
+
+        // 4. Evaluate terminal or cutoff state and backpropagate win probability
+        let value = match sim.result {
+            Some(GameResult::Winner(w)) if w == actor => 1.0,
+            Some(GameResult::Winner(_)) => 0.0,
+            Some(GameResult::Draw) => 0.5,
+            None => eval_to_win_prob(evaluate_state(db, &sim, actor)),
+        };
+
+        arms[chosen_idx].visits += 1;
+        arms[chosen_idx].total_value += value;
+        total_visits += 1;
+    }
+
+    // Pick arm with highest mean value (breaking ties by visit count)
+    arms.into_iter()
+        .max_by(|a, b| {
+            let ma = if a.visits > 0 {
+                a.total_value / a.visits as f64
+            } else {
+                a.prior
+            };
+            let mb = if b.visits > 0 {
+                b.total_value / b.visits as f64
+            } else {
+                b.prior
+            };
+            ma.partial_cmp(&mb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.visits.cmp(&b.visits))
+        })
+        .map(|a| a.action)
+        .unwrap_or(Action::PassPriority)
+}
+
+fn ucb_score(arm: &RootArm, ln_total: f64, c: f64) -> f64 {
+    if arm.visits == 0 {
+        return f64::INFINITY;
+    }
+    let mean = arm.total_value / arm.visits as f64;
+    let explore = c * (ln_total / arm.visits as f64).sqrt();
+    let prior_nudge = 0.25 * arm.prior / (1.0 + arm.visits as f64);
+    mean + explore + prior_nudge
+}

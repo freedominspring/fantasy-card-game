@@ -54,6 +54,8 @@ impl GameState {
             result: None,
             rng,
             log: Vec::new(),
+            pending_mana_taps: Vec::new(),
+            events: Vec::new(),
         };
 
         // Draw opening 6-card hands.
@@ -128,16 +130,35 @@ impl GameState {
         {
             if let Some(odef) = db.get(&other.card_id) {
                 for m in &odef.abilities.static_mods {
-                    if let StaticModifier::OtherFriendlyStatBoost {
-                        filter,
-                        atk: da,
-                        hp: dh,
-                    } = m
-                    {
-                        if self.matches_soldier_filter(perm, other.id, other.controller, filter) {
-                            atk += da;
-                            hp += dh;
+                    match m {
+                        StaticModifier::OtherFriendlyStatBoost {
+                            filter,
+                            atk: da,
+                            hp: dh,
+                        } => {
+                            if self.matches_soldier_filter(perm, other.id, other.controller, filter)
+                            {
+                                atk += da;
+                                hp += dh;
+                            }
                         }
+                        StaticModifier::NightFriendlySubtypeBoost {
+                            subtype,
+                            atk: da,
+                            hp: dh,
+                        } => {
+                            if (self.time_of_day == TimeOfDay::Night || self.night_forced_until_eot)
+                                && self.active_player == perm.controller
+                                && perm
+                                    .subtypes
+                                    .iter()
+                                    .any(|s| s.eq_ignore_ascii_case(subtype))
+                            {
+                                atk += da;
+                                hp += dh;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -271,7 +292,13 @@ impl GameState {
                 let me = self.player(ctrl);
                 opp.life > me.life || opp.hand.len() > me.hand.len()
             }
-            Condition::ControlsCrystalsAtLeast(_) => false,
+            Condition::ControlsCrystalsAtLeast(n) => self.player(ctrl).crystals >= *n,
+            Condition::HasNoCrystals => self.player(ctrl).crystals == 0,
+            Condition::CardInDiscard(name) => self
+                .player(ctrl)
+                .discard
+                .iter()
+                .any(|cid| _db.get(cid).is_some_and(|d| d.name == *name)),
         }
     }
 
@@ -313,6 +340,13 @@ impl GameState {
                     && candidate.id != source_id
                     && candidate.factions.contains(f)
             }
+            SoldierFilter::FriendlySubtypes(subs) => {
+                candidate.controller == source_ctrl
+                    && candidate
+                        .subtypes
+                        .iter()
+                        .any(|cs| subs.iter().any(|req| cs.eq_ignore_ascii_case(req)))
+            }
             SoldierFilter::OtherFriendlySubtypes(subs) => {
                 candidate.controller == source_ctrl
                     && candidate.id != source_id
@@ -345,7 +379,7 @@ impl GameState {
 
     /// Check whether `player` can pay `cost` (with `chosen_x`) using floating Essence
     /// plus Ready Essence-producing permanents (auto-tap), returning the tap plan if payable.
-    fn plan_payment(
+    pub(crate) fn plan_payment(
         &self,
         db: &CardDatabase,
         player: PlayerId,
@@ -645,6 +679,37 @@ impl GameState {
 
         match action {
             Action::Concede => Ok(()),
+            Action::UndoManaTap => {
+                if self
+                    .pending_mana_taps
+                    .last()
+                    .is_some_and(|u| u.player == actor)
+                {
+                    Ok(())
+                } else {
+                    Err(RuleViolation::NothingToUndo)
+                }
+            }
+            Action::AttackWithAll => {
+                if self.phase != Phase::BattleDeclareAttackers || actor != self.active_player {
+                    return Err(RuleViolation::IllegalTiming(self.phase));
+                }
+                if !self.stack.is_empty() {
+                    return Err(RuleViolation::StackNotEmpty);
+                }
+                Ok(())
+            }
+            Action::NoBlocks => {
+                if self.phase != Phase::BattleDeclareBlockers
+                    || actor != self.active_player.opponent()
+                {
+                    return Err(RuleViolation::IllegalTiming(self.phase));
+                }
+                if !self.stack.is_empty() {
+                    return Err(RuleViolation::StackNotEmpty);
+                }
+                Ok(())
+            }
 
             Action::DiscardCard { hand_index } => {
                 if self.phase != Phase::CloseDiscard {
@@ -905,6 +970,9 @@ impl GameState {
                 if ab.cost.build_phase_only && (!is_own_build || !self.stack.is_empty()) {
                     return Err(RuleViolation::IllegalTiming(self.phase));
                 }
+                if ab.cost.require_no_crystals && self.player(actor).crystals > 0 {
+                    return Err(RuleViolation::RequiresNoCrystals);
+                }
                 if ab.cost.tap {
                     if perm.tapped {
                         return Err(RuleViolation::AlreadyTapped(*permanent_id));
@@ -1014,7 +1082,7 @@ impl GameState {
                     if blocker.tapped {
                         return Err(RuleViolation::AlreadyTapped(blocker_id));
                     }
-                    if blocker.cant_attack_or_block_turns > 0 {
+                    if blocker.cant_attack_or_block_turns > 0 || blocker.cant_block_this_turn {
                         return Err(RuleViolation::CantAttackOrBlock(blocker_id));
                     }
                     self.validate_block_pair(db, blocker_id, attacker_id)?;
@@ -1242,6 +1310,12 @@ impl GameState {
                 p.card_type == CardType::Soldier
                     && (self.is_attacking(pid) || self.is_blocking(pid))
             }
+            TargetSpec::FriendlyLand => p.card_type == CardType::Land && p.controller == actor,
+            TargetSpec::FriendlySubtypeSoldier(sub) => {
+                p.card_type == CardType::Soldier
+                    && p.controller == actor
+                    && p.subtypes.iter().any(|s| s.eq_ignore_ascii_case(sub))
+            }
             TargetSpec::OtherFriendlySubtypeSoldier(sub) => {
                 p.card_type == CardType::Soldier
                     && p.controller == actor
@@ -1283,7 +1357,45 @@ impl GameState {
             action: action.clone(),
         });
 
+        if !matches!(action, Action::TapForEssence { .. } | Action::UndoManaTap) {
+            self.pending_mana_taps.clear();
+        }
+
         match action {
+            Action::UndoManaTap => {
+                if let Some(undo) = self.pending_mana_taps.pop() {
+                    if let Some(p) = self.permanent_mut(undo.permanent_id) {
+                        p.tapped = false;
+                    }
+                    for (et, spell_only) in undo.added {
+                        let pool = &mut self.player_mut(undo.player).essence;
+                        if spell_only && et == EssenceType::Neutral {
+                            pool.spell_only_neutral = pool.spell_only_neutral.saturating_sub(1);
+                        } else {
+                            pool.spend_one(et);
+                        }
+                    }
+                    if undo.self_damage > 0 {
+                        self.player_mut(undo.player).life += undo.self_damage as i32;
+                    }
+                    self.events.push(crate::ux::GameEvent::PermanentTapped {
+                        permanent_id: undo.permanent_id,
+                        tapped: false,
+                    });
+                }
+            }
+            Action::AttackWithAll => {
+                let all = self.legal_attackers(db, actor);
+                return self.apply_action(db, Action::DeclareAttackers { attackers: all });
+            }
+            Action::NoBlocks => {
+                return self.apply_action(
+                    db,
+                    Action::DeclareBlockers {
+                        assignments: vec![],
+                    },
+                );
+            }
             Action::Concede => {
                 self.result = Some(GameResult::Winner(actor.opponent()));
                 self.phase = Phase::GameOver;
@@ -1334,12 +1446,22 @@ impl GameState {
                         }
                     }
                 }
-                for (et, spell_only) in to_add {
+                for &(et, spell_only) in &to_add {
                     self.player_mut(actor).essence.add(et, 1, spell_only);
                 }
                 if self_dmg > 0 {
                     self.deal_damage_to_player(actor, self_dmg);
                 }
+                self.pending_mana_taps.push(crate::ux::ManaTapUndo {
+                    player: actor,
+                    permanent_id,
+                    added: to_add,
+                    self_damage: self_dmg,
+                });
+                self.events.push(crate::ux::GameEvent::PermanentTapped {
+                    permanent_id,
+                    tapped: true,
+                });
             }
 
             Action::PlaySoldier { hand_index, target } => {
@@ -1352,6 +1474,7 @@ impl GameState {
                 let perm_id = self.spawn_permanent(db, actor, &card_id, false);
                 self.fire_enters_play_triggers(db, perm_id, &target);
                 self.fire_faction_enters_triggers(db, actor, &def.factions);
+                self.fire_subtype_enters_triggers(db, actor, perm_id, &def.subtypes);
             }
 
             Action::PlayRelic { hand_index, target } => {
@@ -1740,6 +1863,7 @@ impl GameState {
             p.temp_health = 0;
             p.temp_keywords.clear();
             p.combat_damage_prevented = false;
+            p.cant_block_this_turn = false;
             p.mend_used_this_turn = false;
             p.opt_trigger_used = false;
             if p.cant_attack_or_block_turns > 0 {
@@ -1753,6 +1877,8 @@ impl GameState {
             pl.prevent_next_damage = 0;
             pl.prevent_all_friendly_combat_damage = false;
             pl.relic_played_this_turn = false;
+            pl.prevent_all_player_damage_this_turn = false;
+            pl.stored_crystal_bonus_used = false;
         }
         self.night_forced_until_eot = false;
 
@@ -1836,17 +1962,82 @@ impl GameState {
         };
         if let Some(def) = db.get(&item.card_id) {
             let effects = def.abilities.spell_effects.clone();
+            let has_amp = effects
+                .iter()
+                .any(|e| matches!(e, Effect::Amplified(_) | Effect::AmplifiedDamageOverride(_)));
+            let amplified = if has_amp && self.player(item.controller).crystals > 0 {
+                self.player_mut(item.controller).crystals -= 1;
+                self.fire_play_amplified_triggers(db, item.controller);
+                true
+            } else {
+                false
+            };
+            let amp_dmg_override = if amplified {
+                effects.iter().find_map(|e| {
+                    if let Effect::AmplifiedDamageOverride(n) = e {
+                        Some(*n)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             for eff in &effects {
-                self.execute_effect(
-                    db,
-                    item.controller,
-                    None,
-                    eff,
-                    item.chosen_x,
-                    item.mode,
-                    &item.target,
-                );
+                match eff {
+                    Effect::Amplified(inner) => {
+                        if amplified {
+                            self.execute_effect(
+                                db,
+                                item.controller,
+                                None,
+                                inner,
+                                item.chosen_x,
+                                item.mode,
+                                &item.target,
+                            );
+                        }
+                    }
+                    Effect::AmplifiedDamageOverride(_) => {}
+                    Effect::DealDamage {
+                        target,
+                        if_shadow_instead,
+                        also_damage_controller,
+                        ..
+                    } if amp_dmg_override.is_some() => {
+                        let overridden = Effect::DealDamage {
+                            amount: ValueExpr::Fixed(amp_dmg_override.unwrap()),
+                            target: target.clone(),
+                            if_shadow_instead: *if_shadow_instead,
+                            also_damage_controller: *also_damage_controller,
+                        };
+                        self.execute_effect(
+                            db,
+                            item.controller,
+                            None,
+                            &overridden,
+                            item.chosen_x,
+                            item.mode,
+                            &item.target,
+                        );
+                    }
+                    _ => {
+                        self.execute_effect(
+                            db,
+                            item.controller,
+                            None,
+                            eff,
+                            item.chosen_x,
+                            item.mode,
+                            &item.target,
+                        );
+                    }
+                }
             }
+            self.events.push(crate::ux::GameEvent::StackResolved {
+                controller: item.controller,
+                card_id: item.card_id.clone(),
+            });
         }
         self.player_mut(item.controller).discard.push(item.card_id);
         self.cleanup_state_based(db);
@@ -2007,6 +2198,7 @@ impl GameState {
                         summoning_sick: true,
                         skip_next_ready: false,
                         cant_attack_or_block_turns: 0,
+                        cant_block_this_turn: false,
                         temp_attack: 0,
                         temp_health: 0,
                         temp_keywords: vec![],
@@ -2360,7 +2552,136 @@ impl GameState {
                     }
                 }
             }
-            Effect::GainCrystals(_) => {}
+            Effect::GainCrystals(n) => {
+                self.store_crystals(db, controller, *n);
+            }
+            Effect::Amplified(inner) => {
+                self.execute_effect(db, controller, source_id, inner, chosen_x, mode, target);
+            }
+            Effect::AmplifiedDamageOverride(_) => {}
+            Effect::Conditional {
+                condition,
+                then_effects,
+                else_effects,
+            } => {
+                let dummy = Permanent {
+                    id: source_id.unwrap_or(0),
+                    card_id: String::new(),
+                    name: String::new(),
+                    owner: controller,
+                    controller,
+                    card_type: CardType::Spell,
+                    factions: vec![],
+                    subtypes: vec![],
+                    is_token: false,
+                    legendary: false,
+                    base_attack: 0,
+                    base_health: 0,
+                    keywords: vec![],
+                    damage: 0,
+                    tapped: false,
+                    summoning_sick: false,
+                    skip_next_ready: false,
+                    cant_attack_or_block_turns: 0,
+                    cant_block_this_turn: false,
+                    temp_attack: 0,
+                    temp_health: 0,
+                    temp_keywords: vec![],
+                    combat_damage_prevented: false,
+                    attached_to: None,
+                    set_aside_card: None,
+                    mend_used_this_turn: false,
+                    opt_trigger_used: false,
+                    survival_used: false,
+                };
+                let branch = if self.eval_condition(db, &dummy, condition) {
+                    then_effects
+                } else {
+                    else_effects
+                };
+                for sub in branch {
+                    self.execute_effect(db, controller, source_id, sub, chosen_x, mode, target);
+                }
+            }
+            Effect::ReturnNamedFromDiscard {
+                card_name,
+                bonus_life,
+                fallback,
+            } => {
+                let pos = self
+                    .player(controller)
+                    .discard
+                    .iter()
+                    .position(|cid| db.get(cid).is_some_and(|d| d.name == *card_name));
+                if let Some(idx) = pos {
+                    let cid = self.player_mut(controller).discard.remove(idx);
+                    self.player_mut(controller).hand.push(cid);
+                    if *bonus_life > 0 {
+                        self.player_mut(controller).life += *bonus_life as i32;
+                    }
+                } else {
+                    for sub in fallback {
+                        self.execute_effect(db, controller, source_id, sub, chosen_x, mode, target);
+                    }
+                }
+            }
+            Effect::SearchNamedOrSubtype { card_name, subtype } => {
+                let pos = self.player(controller).deck.iter().position(|cid| {
+                    db.get(cid)
+                        .is_some_and(|d| d.name == *card_name || d.has_subtype(subtype))
+                });
+                if let Some(idx) = pos {
+                    let cid = self.player_mut(controller).deck.remove(idx);
+                    self.player_mut(controller).hand.push(cid);
+                }
+                let mut rng = self.rng.clone();
+                rng.shuffle(&mut self.player_mut(controller).deck);
+                self.rng = rng;
+            }
+            Effect::PreventAllDamageToPlayerThisTurn => {
+                self.player_mut(controller)
+                    .prevent_all_player_damage_this_turn = true;
+            }
+            Effect::PreventAttackUntilEndOfTurn { .. } => {
+                if let TargetChoice::Permanent(pid) = target {
+                    if let Some(p) = self.permanent_mut(*pid) {
+                        p.cant_attack_or_block_turns = p.cant_attack_or_block_turns.max(1);
+                    }
+                }
+            }
+            Effect::PreventBlockThisTurn { .. } => {
+                if let TargetChoice::Permanent(pid) = target {
+                    if let Some(p) = self.permanent_mut(*pid) {
+                        p.cant_block_this_turn = true;
+                    }
+                }
+            }
+            Effect::StoreConditionalOnShadow {
+                if_shadow,
+                otherwise,
+            } => {
+                let is_shadow = match target {
+                    TargetChoice::Permanent(pid) => self
+                        .permanent(*pid)
+                        .is_some_and(|p| p.factions.contains(&Faction::Shadow)),
+                    _ => false,
+                };
+                self.store_crystals(
+                    db,
+                    controller,
+                    if is_shadow { *if_shadow } else { *otherwise },
+                );
+            }
+            Effect::IfTargetSubtypeGainLife { subtype, life } => {
+                if let TargetChoice::Permanent(pid) = target {
+                    if self
+                        .permanent(*pid)
+                        .is_some_and(|p| p.subtypes.iter().any(|s| s.eq_ignore_ascii_case(subtype)))
+                    {
+                        self.player_mut(controller).life += *life as i32;
+                    }
+                }
+            }
         }
     }
 
@@ -2369,11 +2690,81 @@ impl GameState {
     // -----------------------------------------------------------------------
 
     fn deal_damage_to_player(&mut self, player: PlayerId, amount: u32) -> u32 {
+        if self.player(player).prevent_all_player_damage_this_turn {
+            return 0;
+        }
         let prevent = self.player(player).prevent_next_damage.min(amount);
         self.player_mut(player).prevent_next_damage -= prevent;
         let final_dmg = amount - prevent;
         self.player_mut(player).life -= final_dmg as i32;
+        if final_dmg > 0 {
+            self.events.push(crate::ux::GameEvent::DamageDealt {
+                target_permanent: None,
+                target_player: Some(player),
+                amount: final_dmg,
+                is_combat: false,
+            });
+            self.events.push(crate::ux::GameEvent::LifeChanged {
+                player,
+                delta: -(final_dmg as i32),
+                new_life: self.player(player).life,
+            });
+        }
         final_dmg
+    }
+
+    pub fn store_crystals(&mut self, db: &CardDatabase, player: PlayerId, amount: u32) {
+        let mut cap = 3u32;
+        let mut bonus = 0u32;
+        for p in self.permanents.iter().filter(|p| p.controller == player) {
+            if let Some(def) = db.get(&p.card_id) {
+                for m in &def.abilities.static_mods {
+                    if let StaticModifier::MaxCrystalCap(c) = m {
+                        cap = cap.max(*c);
+                    }
+                }
+                if !self.player(player).stored_crystal_bonus_used {
+                    for tr in &def.abilities.triggers {
+                        if matches!(tr.event, TriggerEvent::StoreCrystal { .. }) {
+                            if let Some(Effect::GainCrystals(b)) = tr.effects.first() {
+                                bonus += *b;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if bonus > 0 {
+            self.player_mut(player).stored_crystal_bonus_used = true;
+        }
+        let cur = self.player(player).crystals;
+        self.player_mut(player).crystals = (cur + amount + bonus).min(cap);
+    }
+
+    fn fire_play_amplified_triggers(&mut self, db: &CardDatabase, player: PlayerId) {
+        let mut triggers: Vec<(PermanentId, Vec<Effect>)> = Vec::new();
+        for p in self.permanents.iter().filter(|p| p.controller == player) {
+            if let Some(d) = db.get(&p.card_id) {
+                for tr in &d.abilities.triggers {
+                    if tr.event == TriggerEvent::PlayAmplifiedSpell {
+                        triggers.push((p.id, tr.effects.clone()));
+                    }
+                }
+            }
+        }
+        for (pid, effs) in triggers {
+            for eff in &effs {
+                self.execute_effect(
+                    db,
+                    player,
+                    Some(pid),
+                    eff,
+                    0,
+                    0,
+                    &TargetChoice::Permanent(pid),
+                );
+            }
+        }
     }
 
     fn deal_damage_to_soldier(
@@ -2627,6 +3018,7 @@ impl GameState {
             summoning_sick: def.card_type == CardType::Soldier,
             skip_next_ready: false,
             cant_attack_or_block_turns: 0,
+            cant_block_this_turn: false,
             temp_attack: 0,
             temp_health: 0,
             temp_keywords: vec![],
@@ -2660,6 +3052,43 @@ impl GameState {
                 for eff in &tr.effects {
                     self.execute_effect(db, ctrl, Some(perm_id), eff, 0, 0, target);
                 }
+            }
+        }
+    }
+
+    fn fire_subtype_enters_triggers(
+        &mut self,
+        db: &CardDatabase,
+        controller: PlayerId,
+        entering_id: PermanentId,
+        subtypes: &[String],
+    ) {
+        let mut triggers: Vec<(PermanentId, Vec<Effect>)> = Vec::new();
+        for p in self
+            .permanents
+            .iter()
+            .filter(|p| p.controller == controller)
+        {
+            if let Some(d) = db.get(&p.card_id) {
+                for tr in &d.abilities.triggers {
+                    if let TriggerEvent::FriendlySubtypeEnters {
+                        subtype,
+                        exclude_self,
+                    } = &tr.event
+                    {
+                        if (*exclude_self && p.id == entering_id)
+                            || !subtypes.iter().any(|s| s.eq_ignore_ascii_case(subtype))
+                        {
+                            continue;
+                        }
+                        triggers.push((p.id, tr.effects.clone()));
+                    }
+                }
+            }
+        }
+        for (pid, effs) in triggers {
+            for eff in &effs {
+                self.execute_effect(db, controller, Some(pid), eff, 0, 0, &TargetChoice::None);
             }
         }
     }
@@ -3276,7 +3705,7 @@ impl GameState {
         actions
     }
 
-    fn candidate_targets_for_enters(
+    pub(crate) fn candidate_targets_for_enters(
         &self,
         db: &CardDatabase,
         actor: PlayerId,
@@ -3293,6 +3722,17 @@ impl GameState {
             }
         }
         vec![TargetChoice::None]
+    }
+
+    pub(crate) fn candidate_targets_for_spell(
+        &self,
+        db: &CardDatabase,
+        actor: PlayerId,
+        def: &CardDef,
+        mode: usize,
+    ) -> Vec<TargetChoice> {
+        let spec = primary_target_spec(&def.abilities.spell_effects, mode);
+        self.candidate_targets(db, actor, None, spec.as_ref())
     }
 
     fn candidate_targets(

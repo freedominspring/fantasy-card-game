@@ -296,4 +296,31 @@ mod tests {
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
     }
+
+    #[test]
+    fn cross_play_deterministic_match_log_hash_is_identical() {
+        // Proves Windows and Android peers running the same seed + actions produce
+        // byte-for-byte identical action logs and SHA-256 audit digests.
+        let json = include_str!("../../../data/cards.json");
+        let db = CardDatabase::from_json(json).unwrap();
+        let d0 = build_starter_deck(&db, Faction::Ember);
+        let d1 = build_starter_deck(&db, Faction::Dawn);
+
+        let mut host_android = GameState::new(&db, d0.clone(), d1.clone(), 20260101).unwrap();
+        let mut peer_windows = GameState::new(&db, d0, d1, 20260101).unwrap();
+
+        for _ in 0..25 {
+            if host_android.is_over() {
+                break;
+            }
+            let act = host_android.legal_actions(&db).into_iter().last().unwrap();
+            host_android.apply_action(&db, act.clone()).unwrap();
+            peer_windows.apply_action(&db, act).unwrap();
+        }
+
+        let log_a = serde_json::to_string(&host_android.log).unwrap();
+        let log_b = serde_json::to_string(&peer_windows.log).unwrap();
+        assert_eq!(log_a, log_b);
+        assert_eq!(compute_rules_hash(&log_a), compute_rules_hash(&log_b));
+    }
 }

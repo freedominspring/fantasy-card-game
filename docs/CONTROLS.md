@@ -1,0 +1,30 @@
+# Controls & Input Mapping (Touch, Xbox/Android Gamepad, Mouse & Keyboard)
+
+All three input modes route through `crates/client/src/input.rs` (`InputRouter`) into one shared `SemanticUiAction` enum. Every screen, menu, deck-builder, trade window, and duel action is 100% reachable from any single input device.
+
+- **Auto-switching prompts:** HUD glyphs switch automatically to Touch, Gamepad, or Mouse & Keyboard based on the last input event or controller hot-plug.
+- **Generic button glyphs:** Controller prompts render our own clean generic glyphs (`[A]`, `[B]`, `[X]`, `[Y]`, `[LB]`, `[RB]`, `[LT]`, `[RT]`) — never trademarked Microsoft/Xbox logos.
+- **Hot-plugging & remapping:** Connecting or disconnecting a Bluetooth/USB controller (Android `GameActivity` / Windows XInput via `gilrs`) updates `InputMode` live without pausing or losing match state. All gamepad and keyboard bindings are remappable via `GamepadBindings::rebind` and `KeyboardBindings::rebind`.
+
+## Unified Mapping Table
+
+| Semantic Action | Touch (Android Phone/Tablet) | Gamepad (Xbox / Android TV / Windows XInput) | Mouse & Keyboard (Windows) |
+| --- | --- | --- | --- |
+| `Select` / `Confirm` | Tap | `[A]` (South) | Left-click / `Enter` |
+| `Back` / Cancel | Back gesture / Back button | `[B]` (East) | `Esc` |
+| `Inspect` card | Long-press card | `[Y]` (North) or Right Stick tilt/press | Right-click |
+| `PlayCard` | Drag card from hand onto board | `[A]` on focused hand card | Drag card or click playable card |
+| `Target` | Tap valid highlighted target | Move focus to target + `[A]` | Left-click highlighted target |
+| `PassPriority` | Tap Pass / Resolve button | `[X]` (West) | `Space` |
+| `AttackAll` | Tap "Attack All" button | Action Bar focus or remapped shortcut | `A` |
+| `NoBlocks` | Tap "No Blocks" button | Action Bar focus or remapped shortcut | `N` |
+| `ToggleFullControl` | Tap Full Control badge | `[VIEW]` (Select) | `F` |
+| `OpenMenu` | Tap Menu icon | `[MENU]` (Start) | `Esc` |
+| `NavigateUp/Down/Left/Right` | Direct tap | D-Pad / Left Stick (0.45 deadzone) | Arrow keys |
+| `CycleZoneNext` / `Prev` | Direct tap on zone | `[RB]` / `[LB]` | `Tab` |
+| `ScrollHandLeft` / `Right` | Swipe hand left / right | `[LT]` / `[RT]` | Mouse wheel scroll |
+| `SelectHandSlot(0..8)` | Tap card in hand | D-Pad Left/Right in Hand zone | Number keys `1`–`9` |
+
+## Focus-Based Navigation & Android TV Remotes
+
+When `InputMode::Gamepad` is active (or on `LayoutProfile::AndroidTv`), a high-contrast visible focus ring highlights the active `FocusTarget { zone, index }` across five zones: `Hand`, `PlayerBoard`, `OpponentBoard`, `Stack`, and `ActionBar`. Basic Android TV D-pad remotes (Up/Down/Left/Right + Select + Back) can reach every action via the `ActionBar` zone without needing shoulder buttons.

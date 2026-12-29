@@ -3,6 +3,7 @@
 pub mod booster;
 pub mod campaign;
 pub mod collection;
+pub mod starter;
 pub mod trade;
 
 #[cfg(test)]
@@ -10,6 +11,7 @@ mod tests {
     use crate::booster::*;
     use crate::campaign::*;
     use crate::collection::*;
+    use crate::starter::*;
     use crate::trade::*;
     use fcg_core::card::CardDatabase;
     use fcg_core::rng::GameRng;
@@ -163,5 +165,62 @@ mod tests {
             col_a.receive_from_trade(&db, dup),
             Err(CollectionError::DuplicateSerial(_))
         ));
+    }
+
+    #[test]
+    fn ten_thousand_random_starter_decks_are_legal_castable_and_in_power_band() {
+        let db = load_db();
+        let mut min_p = f64::INFINITY;
+        let mut max_p = f64::NEG_INFINITY;
+
+        for seed in 0u64..10_000 {
+            let mut col = DeviceCollection::new("fresh-install");
+            let gen = generate_starter_deck(&db, &mut col, "base-01", seed)
+                .expect("Starter deck generation must succeed on every fresh install");
+
+            assert_eq!(gen.card_ids.len(), 40);
+            assert!(
+                fcg_core::deck::validate_deck(&db, &gen.card_ids).is_ok(),
+                "Seed {} failed deck validation",
+                seed
+            );
+            assert!(gen.soldier_count >= 15, "Seed {} had < 15 soldiers", seed);
+            assert!(
+                gen.interaction_count >= 2,
+                "Seed {} had < 2 interaction spells",
+                seed
+            );
+            assert!(
+                (STARTER_POWER_MIN..=STARTER_POWER_MAX).contains(&gen.power_score),
+                "Seed {} power {:.2} outside [{:.1}, {:.1}]",
+                seed,
+                gen.power_score,
+                STARTER_POWER_MIN,
+                STARTER_POWER_MAX
+            );
+            min_p = min_p.min(gen.power_score);
+            max_p = max_p.max(gen.power_score);
+
+            // Check no Crown cards & every non-basic card is castable with the deck's Basic Lands
+            let mut basic_count = 0usize;
+            for cid in &gen.card_ids {
+                let c = db.get(cid).unwrap();
+                assert_ne!(c.rarity, fcg_core::card::Rarity::Crown);
+                if c.is_basic_land() {
+                    basic_count += 1;
+                } else {
+                    assert!(
+                        is_castable_in_factions(c, &gen.factions),
+                        "Seed {} card {} uncastable in {:?}",
+                        seed,
+                        c.name,
+                        gen.factions
+                    );
+                }
+            }
+            assert_eq!(basic_count, 17);
+            assert_eq!(gen.minted_instances.len(), 23);
+        }
+        assert!(min_p >= STARTER_POWER_MIN && max_p <= STARTER_POWER_MAX);
     }
 }

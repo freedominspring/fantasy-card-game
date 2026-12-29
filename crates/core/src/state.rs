@@ -2,6 +2,7 @@
 
 use crate::card::{CardType, EssenceType, Faction, Keyword};
 use crate::rng::GameRng;
+use crate::ux::{GameEvent, ManaTapUndo};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -151,6 +152,7 @@ pub struct Permanent {
     pub skip_next_ready: bool,
     /// Number of upcoming turns this soldier cannot attack or block (e.g., Faerie Love Spell).
     pub cant_attack_or_block_turns: u8,
+    pub cant_block_this_turn: bool,
     /// Temporary end-of-turn stat and keyword buffs.
     pub temp_attack: i32,
     pub temp_health: i32,
@@ -184,6 +186,10 @@ pub struct PlayerState {
     pub prevent_all_friendly_combat_damage: bool,
     /// Tracks whether once-per-turn relic trigger fired for this player.
     pub relic_played_this_turn: bool,
+    /// Stored Crystal charges (default max 3; raised to 4 by Prismatic Hourglass).
+    pub crystals: u32,
+    pub prevent_all_player_damage_this_turn: bool,
+    pub stored_crystal_bonus_used: bool,
 }
 
 impl PlayerState {
@@ -200,6 +206,9 @@ impl PlayerState {
             prevent_next_damage: 0,
             prevent_all_friendly_combat_damage: false,
             relic_played_this_turn: false,
+            crystals: 0,
+            prevent_all_player_damage_this_turn: false,
+            stored_crystal_bonus_used: false,
         }
     }
 }
@@ -284,6 +293,12 @@ pub enum Action {
     PassPriority,
     /// Discard a card during `CloseDiscard` when hand > 7 cards.
     DiscardCard { hand_index: usize },
+    /// Undo the most recent manual `TapForEssence` before committing to a spell/ability.
+    UndoManaTap,
+    /// Bulk combat action: attack with every legally eligible Soldier (MTG Arena style).
+    AttackWithAll,
+    /// Bulk combat action: declare zero blockers and proceed straight to damage.
+    NoBlocks,
     /// Immediately concede the match.
     Concede,
 }
@@ -339,6 +354,10 @@ pub enum RuleViolation {
     InvalidAbilityIndex(usize),
     #[error("Duplicate attacker or blocker in combat declaration")]
     DuplicateCombatant,
+    #[error("No manual mana tap available to undo")]
+    NothingToUndo,
+    #[error("Ability requires having 0 Crystal")]
+    RequiresNoCrystals,
 }
 
 /// Complete, serializable authoritative state of a two-player duel.
@@ -361,6 +380,10 @@ pub struct GameState {
     pub result: Option<GameResult>,
     pub rng: GameRng,
     pub log: Vec<ActionLogEntry>,
+    /// Uncommitted manual mana taps that can be undone via `Action::UndoManaTap`.
+    pub pending_mana_taps: Vec<ManaTapUndo>,
+    /// Structured animation event stream drained by the graphical client.
+    pub events: Vec<GameEvent>,
 }
 
 impl GameState {

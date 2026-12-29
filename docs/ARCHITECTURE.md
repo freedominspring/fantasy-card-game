@@ -1,0 +1,45 @@
+# System Architecture
+
+## Cargo Workspace Crates
+
+| Crate | Purpose |
+| --- | --- |
+| `crates/core` (`fcg-core`) | Authoritative rules engine, 1,000-card database loader, 100%-coverage `rules_parser`, structured `CardAbilities`, deterministic seeded RNG, and MTG Arena-inspired `ux.rs` API. |
+| `crates/progression` (`fcg-progression`) | 14-card 30-min booster opener with pity timers & <3 preference, 10-year supply simulator, monotonic anti-idle `ActivePlayTimer`, 5-chapter campaign + XP/levels, atomic 2PC `TradeSession` + SHA-256 `TradeLedger`, and randomized fresh-install `starter.rs` generator. |
+| `crates/ai` (`fcg-ai`) | Determinized (Information Set) MCTS (`mcts.rs`), rich board/hand/Crystal/lethal evaluator (`eval.rs`), Easy/Normal/Hard presets, 6-chapter campaign opponent deck-builder (`campaign_decks.rs`), and self-play harness (`sim.rs`). |
+| `crates/net` (`fcg-net`) | Offline LAN P2P cross-play protocol: `DiscoveryBeacon`, 6-digit pairing, SHA-256 deck/rules commitments, hidden-info-safe `PlayerView`, host-authoritative `NetMessage`, and 2PC trade packets. |
+| `crates/client` (`fcg-client`) | Cross-platform Windows + Android client layer: unified `input.rs` (Touch + Xbox/Android Gamepad + Mouse & Keyboard), responsive `layout.rs` (Portrait, Landscape, Android TV, Desktop), and `#[cfg]`-gated `platform.rs`. |
+| `crates/cli` (`fcg-cli`) | Developer & balance CLI: `duel`, `supply-sim`, `balance`, `mcts-bench`, `starter-balance`. |
+
+## Data Flow & Authoritative Boundaries
+```
+[data/cards.json (1,000 cards)]
+        │
+        ▼ (compile once at startup; 0 ignored clauses)
+[fcg-core: CardDb + Engine + GameEvent stream]
+   ├──► [fcg-ai: Determinized MCTS / Campaign Bots]
+   ├──► [fcg-progression: Collection, Boosters, Starter Decks, TradeLedger]
+   ├──► [fcg-net: Host-Authoritative LAN P2P (Windows <-> Android)]
+   └──► [fcg-client: InputRouter + ResponsiveLayout + Bevy UI (v0.4.0)]
+```
+
+## MTG Arena-Inspired Engine UX API (`crates/core/src/ux.rs`)
+- **Auto-tap mana solver:** `preview_auto_tap` shows which Lands will tap before casting; `Action::UndoManaTap` reverses manual taps prior to commitment.
+- **Highlight queries:** `playable_hand_indices`, `valid_targets_for_hand_card`, `legal_attackers`, and `legal_blockers_for_attacker`.
+- **Smart auto-pass:** Automatically passes empty priority windows unless `PhaseStops` or `full_control` is enabled.
+- **Bulk combat shortcuts:** `Action::AttackWithAll` and `Action::NoBlocks`.
+- **Rope timer & animations:** `TurnTimerConfig`/`TurnTimerState` plus a structured `GameEvent` queue (`drain_events`) so the UI never has to infer animations from state diffs.
+
+## Graphical Client & Platform Notes (Windows & Android)
+- **Recommended engine:** **Bevy** (pure Rust, compiles cleanly to `x86_64-pc-windows-msvc` and `aarch64-linux-android` via `cargo-apk` / `xbuild`, integrates with `gilrs` for Windows XInput & Android `GameActivity` controllers).
+- **Platform abstraction (`crates/client/src/platform.rs`):** Keeps OS-specific code minimal behind `#[cfg(target_os = "android")]` and `#[cfg(target_os = "windows")]` for save paths, LAN discovery backends, and default form factor.
+- **Responsive layout profiles (`crates/client/src/layout.rs`):**
+  - `PortraitPhone` (tall vertical board, bottom fanned hand)
+  - `LandscapePhone` (side-by-side board, compact HUD)
+  - `AndroidTv` (16:9 widescreen, **5% overscan safe-area margins**, 1.35× UI scale, gamepad-first focus ring)
+  - `DesktopWindow` (resizable Windows landscape & fullscreen with hover tooltips)
+  - Live `on_resize(width, height)` handles rotation and window resizing without losing match state.
+- **Android Manifest checklist (for `v0.4.0` APK packaging):**
+  - Declare `android.software.leanback` (`required="false"`) + `LEANBACK_LAUNCHER` intent filter and TV banner for Android TV.
+  - Declare `android.hardware.touchscreen` (`required="false"`) and `android.hardware.gamepad` (`required="false"`) so phones, tablets, TVs, and controller-only setups can all install.
+  - Set `android:screenOrientation="fullSensor"` and handle `orientation|screenSize|keyboardHidden` config changes seamlessly.

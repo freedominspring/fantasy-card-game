@@ -298,6 +298,92 @@ fn try_parse_pair(
         return Some(2);
     }
 
+    // "Return target Faerie Love Spell from your discard pile to your hand and gain N life. If you don't, draw a card and gain M life."
+    if let Some(n) = strip_prefix_suffix(
+        s1,
+        "Return target Faerie Love Spell from your discard pile to your hand and gain ",
+        " life",
+    )
+    .and_then(|x| x.parse::<u32>().ok())
+    {
+        if let Some(m) = strip_prefix_suffix(s2, "If you don't, draw a card and gain ", " life")
+            .and_then(|x| x.parse::<u32>().ok())
+        {
+            out.spell_effects.push(Effect::ReturnNamedFromDiscard {
+                card_name: "Faerie Love Spell".into(),
+                bonus_life: n,
+                fallback: vec![Effect::DrawCards(1), Effect::GainLife(m)],
+            });
+            return Some(2);
+        }
+    }
+
+    // "Tap: Store N. Use this ability only if you have no Crystal."
+    if let Some(n) = s1
+        .strip_prefix("Tap: Store ")
+        .and_then(|x| x.parse::<u32>().ok())
+    {
+        if s2 == "Use this ability only if you have no Crystal" {
+            out.activated.push(ActivatedAbility {
+                cost: ActivatedCost {
+                    tap: true,
+                    require_no_crystals: true,
+                    ..Default::default()
+                },
+                effects: vec![Effect::GainCrystals(n)],
+            });
+            return Some(2);
+        }
+    }
+
+    // "Tap: Look at the top card of your deck; you may put it on the bottom. If you have N or more Crystal, gain M life."
+    if s1 == "Tap: Look at the top card of your deck; you may put it on the bottom" {
+        if let Some(rest) = s2.strip_prefix("If you have ") {
+            if let Some((n_s, after)) = rest.split_once(" or more Crystal, gain ") {
+                if let Some(m_s) = after.strip_suffix(" life") {
+                    if let (Ok(n), Ok(m)) = (n_s.parse::<u32>(), m_s.parse::<u32>()) {
+                        out.activated.push(ActivatedAbility {
+                            cost: ActivatedCost {
+                                tap: true,
+                                ..Default::default()
+                            },
+                            effects: vec![
+                                Effect::Scry {
+                                    count: 1,
+                                    to_hand: 0,
+                                    keep_on_top: false,
+                                },
+                                Effect::Conditional {
+                                    condition: Condition::ControlsCrystalsAtLeast(n),
+                                    then_effects: vec![Effect::GainLife(m)],
+                                    else_effects: vec![],
+                                },
+                            ],
+                        });
+                        return Some(2);
+                    }
+                }
+            }
+        }
+    }
+
+    // "When <SELF> enters play, Store N. You gain M life."
+    if let Some(n) = s1
+        .strip_prefix("When <SELF> enters play, Store ")
+        .and_then(|x| x.parse::<u32>().ok())
+    {
+        if let Some(m) =
+            strip_prefix_suffix(s2, "You gain ", " life").and_then(|x| x.parse::<u32>().ok())
+        {
+            out.triggers.push(TriggeredAbility {
+                event: TriggerEvent::EntersPlay,
+                condition: Condition::Always,
+                effects: vec![Effect::GainCrystals(n), Effect::GainLife(m)],
+            });
+            return Some(2);
+        }
+    }
+
     // "Ready target soldier you control. It gets +A/+H until end of turn."
     if s1 == "Ready target soldier you control" {
         if let Some(stat_str) = strip_prefix_suffix(s2, "It gets ", " until end of turn") {
@@ -395,7 +481,7 @@ fn try_parse_activated(s: &str) -> Option<ActivatedAbility> {
 fn parse_activated_cost(c: &str) -> Option<ActivatedCost> {
     let mut cost = ActivatedCost::default();
     match c {
-        "Tap" => {
+        "Tap" | "Tap <SELF>" => {
             cost.tap = true;
             return Some(cost);
         }
@@ -659,6 +745,80 @@ fn try_parse_triggered(s: &str) -> Option<TriggeredAbility> {
         }
     }
 
+    // Play an Amplified Spell
+    if let Some(rest) = s.strip_prefix("Whenever you play an Amplified Spell, ") {
+        if let Some((a, h)) = parse_self_temp_buff(rest) {
+            return Some(TriggeredAbility {
+                event: TriggerEvent::PlayAmplifiedSpell,
+                condition: Condition::Always,
+                effects: vec![Effect::BuffTarget {
+                    target: TargetSpec::TriggeringSoldier,
+                    atk: a,
+                    hp: h,
+                    keyword: None,
+                    alt_if_subtype: None,
+                }],
+            });
+        }
+        let effects = parse_effect_list(rest)?;
+        return Some(TriggeredAbility {
+            event: TriggerEvent::PlayAmplifiedSpell,
+            condition: Condition::Always,
+            effects,
+        });
+    }
+
+    // Store Crystal trigger
+    if let Some(n) = strip_prefix_suffix(
+        s,
+        "Once during each of your turns, when you Store Crystal, Store ",
+        " additional Crystal",
+    )
+    .and_then(|x| x.parse::<u32>().ok())
+    {
+        return Some(TriggeredAbility {
+            event: TriggerEvent::StoreCrystal {
+                once_per_turn: true,
+            },
+            condition: Condition::Always,
+            effects: vec![Effect::GainCrystals(n)],
+        });
+    }
+
+    // Faerie enters play triggers
+    if let Some(rest) = s.strip_prefix("Whenever another Faerie you control enters play, ") {
+        let effects = parse_effect_list(rest)?;
+        return Some(TriggeredAbility {
+            event: TriggerEvent::FriendlySubtypeEnters {
+                subtype: "Faerie".into(),
+                exclude_self: true,
+            },
+            condition: Condition::Always,
+            effects,
+        });
+    }
+    if let Some(rest) = s.strip_prefix("Whenever a Faerie you control enters play, ") {
+        let effects = parse_effect_list(rest)?;
+        return Some(TriggeredAbility {
+            event: TriggerEvent::FriendlySubtypeEnters {
+                subtype: "Faerie".into(),
+                exclude_self: false,
+            },
+            condition: Condition::Always,
+            effects,
+        });
+    }
+
+    // Bearer deals combat damage to player
+    if let Some(rest) = s.strip_prefix("Whenever the bearer deals combat damage to a player, ") {
+        let effects = parse_effect_list(rest)?;
+        return Some(TriggeredAbility {
+            event: TriggerEvent::BearerDealsCombatDamageToPlayer,
+            condition: Condition::Always,
+            effects,
+        });
+    }
+
     // Play a Relic
     if let Some(rest) = s.strip_prefix("Once per turn, when you play a Relic, ") {
         let effects = parse_effect_list(rest)?;
@@ -703,6 +863,41 @@ fn try_parse_static(s: &str) -> Option<Vec<StaticModifier>> {
     // Vanguard while blocking
     if s == "<SELF> have Vanguard while blocking" || s == "<SELF> has Vanguard while blocking" {
         return Some(vec![StaticModifier::VanguardWhileBlocking]);
+    }
+
+    // Crystal cap & Amplified spell discount
+    if let Some(rest) = s.strip_prefix("You can have up to ") {
+        if let Some((n_s, _)) = rest.split_once(" Crystal instead of ") {
+            if let Ok(n) = n_s.parse::<u32>() {
+                return Some(vec![StaticModifier::MaxCrystalCap(n)]);
+            }
+        }
+    }
+    if let Some(n) = strip_prefix_suffix(
+        s,
+        "Amplified Spells you play cost ",
+        " less generic Essence",
+    )
+    .and_then(|x| x.parse::<u32>().ok())
+    {
+        return Some(vec![StaticModifier::AmplifiedSpellDiscount(n)]);
+    }
+    if let Some(rest) =
+        s.strip_prefix("Whenever it is Night during your turn, Faeries you control get ")
+    {
+        let (atk, hp) = parse_stat_delta(rest)?;
+        return Some(vec![StaticModifier::NightFriendlySubtypeBoost {
+            subtype: "Faerie".into(),
+            atk,
+            hp,
+        }]);
+    }
+    if let Some(kw_str) = s.strip_prefix("Other Faeries you control have ") {
+        let kw = Keyword::parse(kw_str)?;
+        return Some(vec![StaticModifier::OtherFriendlyKeyword {
+            filter: SoldierFilter::OtherFriendlySubtypes(vec!["Faerie".into()]),
+            keyword: kw,
+        }]);
     }
 
     // Equip cost reduction
@@ -834,7 +1029,7 @@ fn try_parse_static(s: &str) -> Option<Vec<StaticModifier>> {
     // "Other <group> you control get +A/+H"
     if let Some(rest) = s.strip_prefix("Other ") {
         let (group_str, stat_str) = rest.split_once(" you control get ")?;
-        let (atk, hp) = parse_stat_delta(stat_str)?;
+        let (atk, hp, kw) = parse_stat_and_keyword(stat_str)?;
         let filter = match group_str {
             "soldiers" => SoldierFilter::OtherFriendly,
             "Shadow soldiers" => SoldierFilter::OtherFriendlyFaction(Faction::Shadow),
@@ -849,19 +1044,32 @@ fn try_parse_static(s: &str) -> Option<Vec<StaticModifier>> {
             "Elves and Halflings" => {
                 SoldierFilter::OtherFriendlySubtypes(vec!["Elf".into(), "Halfling".into()])
             }
+            "Faeries" => SoldierFilter::OtherFriendlySubtypes(vec!["Faerie".into()]),
             _ => return None,
         };
-        return Some(vec![StaticModifier::OtherFriendlyStatBoost {
-            filter,
+        let mut mods = vec![StaticModifier::OtherFriendlyStatBoost {
+            filter: filter.clone(),
             atk,
             hp,
-        }]);
+        }];
+        if let Some(keyword) = kw {
+            mods.push(StaticModifier::OtherFriendlyKeyword { filter, keyword });
+        }
+        return Some(mods);
     }
 
     None
 }
 
 fn parse_condition(c: &str) -> Option<Condition> {
+    if c == "you have Crystal" {
+        return Some(Condition::ControlsCrystalsAtLeast(1));
+    }
+    if let Some(n) =
+        strip_prefix_suffix(c, "you have ", " Crystal").and_then(|x| x.parse::<u32>().ok())
+    {
+        return Some(Condition::ControlsCrystalsAtLeast(n));
+    }
     if c == "<SELF> is attacking" {
         return Some(Condition::IsAttacking);
     }
@@ -918,6 +1126,74 @@ fn parse_effect_list(s: &str) -> Option<Vec<Effect>> {
         }]);
     }
 
+    // Amplified: ...
+    if let Some(rest) = s.strip_prefix("Amplified: ") {
+        if let Some(n) = rest
+            .strip_prefix("deal ")
+            .and_then(|r| r.split_once(" damage instead of "))
+            .and_then(|(a, _)| a.parse::<u32>().ok())
+        {
+            return Some(vec![Effect::AmplifiedDamageOverride(n)]);
+        }
+        if rest == "draw an additional card" {
+            return Some(vec![Effect::Amplified(Box::new(Effect::DrawCards(1)))]);
+        }
+        if rest == "those soldiers don't become Ready during their controllers' next Ready phase" {
+            return Some(vec![Effect::Amplified(Box::new(Effect::FreezeTarget(
+                TargetSpec::TriggeringSoldier,
+            )))]);
+        }
+        if let Some(kw_str) =
+            strip_prefix_suffix(rest, "those soldiers also gain ", " until end of turn")
+        {
+            let kw = Keyword::parse(kw_str)?;
+            return Some(vec![Effect::Amplified(Box::new(Effect::BuffAll {
+                filter: SoldierFilter::AllFriendly,
+                atk: 0,
+                hp: 0,
+                keyword: Some(kw),
+            }))]);
+        }
+        if let Some(stat_str) =
+            strip_prefix_suffix(rest, "that soldier also gets ", " until end of turn")
+        {
+            let (atk, hp) = parse_stat_delta(stat_str)?;
+            return Some(vec![Effect::Amplified(Box::new(Effect::BuffTarget {
+                target: TargetSpec::TriggeringSoldier,
+                atk,
+                hp,
+                keyword: None,
+                alt_if_subtype: None,
+            }))]);
+        }
+        if rest == "prevent all damage that would be dealt to you this turn" {
+            return Some(vec![Effect::Amplified(Box::new(
+                Effect::PreventAllDamageToPlayerThisTurn,
+            ))]);
+        }
+        let sub = parse_effect_list(rest)?;
+        let eff = if sub.len() == 1 {
+            sub.into_iter().next().unwrap()
+        } else {
+            return None;
+        };
+        return Some(vec![Effect::Amplified(Box::new(eff))]);
+    }
+
+    // Store N, then <effect> / Store N and gain M life
+    if let Some(rest) = s.strip_prefix("Store ") {
+        if let Some((n_s, after)) = rest
+            .split_once(", then ")
+            .or_else(|| rest.split_once(" and "))
+        {
+            if let Ok(n) = n_s.parse::<u32>() {
+                let mut effs = vec![Effect::GainCrystals(n)];
+                effs.extend(parse_effect_list(after)?);
+                return Some(effs);
+            }
+        }
+    }
+
     // Essence-producing abilities (starts with "Add ")
     if s.starts_with("Add ") {
         if let Some(opts) = parse_essence_options(s) {
@@ -962,6 +1238,14 @@ fn parse_effect_list(s: &str) -> Option<Vec<Effect>> {
                 }
             }
         }
+    }
+
+    if s == "Draw 2 cards if you control a Faerie; otherwise draw 1 card and gain 2 life" {
+        return Some(vec![Effect::Conditional {
+            condition: Condition::ControlsSubtype("Faerie".into()),
+            then_effects: vec![Effect::DrawCards(2)],
+            else_effects: vec![Effect::DrawCards(1), Effect::GainLife(2)],
+        }]);
     }
 
     // Compound: "Deal N damage to ... and [you ]gain M life"
@@ -1063,6 +1347,123 @@ fn parse_single_effect(s: &str) -> Option<Vec<Effect>> {
         .and_then(|x| x.parse::<u32>().ok())
     {
         return Some(vec![Effect::EachOpponentLoseLife(n)]);
+    }
+
+    // Store N (GainCrystals)
+    if let Some(n) = s.strip_prefix("Store ").and_then(|x| x.parse::<u32>().ok()) {
+        return Some(vec![Effect::GainCrystals(n)]);
+    }
+
+    // Conditional Store on Shadow
+    if let Some(rest) = s.strip_prefix("If it is a Shadow soldier, Store ") {
+        if let Some((a_s, b_s)) = rest.split_once("; otherwise Store ") {
+            if let (Ok(a), Ok(b)) = (a_s.parse::<u32>(), b_s.parse::<u32>()) {
+                return Some(vec![Effect::StoreConditionalOnShadow {
+                    if_shadow: a,
+                    otherwise: b,
+                }]);
+            }
+        }
+    }
+
+    // Conditional Faerie checks on spells
+    if s == "If Faerie Love Spell is in your discard pile, draw a card" {
+        return Some(vec![Effect::Conditional {
+            condition: Condition::CardInDiscard("Faerie Love Spell".into()),
+            then_effects: vec![Effect::DrawCards(1)],
+            else_effects: vec![],
+        }]);
+    }
+    if let Some(n) = strip_prefix_suffix(s, "If it is a Faerie, gain ", " life")
+        .and_then(|x| x.parse::<u32>().ok())
+    {
+        return Some(vec![Effect::IfTargetSubtypeGainLife {
+            subtype: "Faerie".into(),
+            life: n,
+        }]);
+    }
+    if s == "Draw 2 cards if you control a Faerie; otherwise draw 1 card and gain 2 life" {
+        return Some(vec![Effect::Conditional {
+            condition: Condition::ControlsSubtype("Faerie".into()),
+            then_effects: vec![Effect::DrawCards(2)],
+            else_effects: vec![Effect::DrawCards(1), Effect::GainLife(2)],
+        }]);
+    }
+
+    // Search for Faerie Love Spell or another Faerie card
+    if s == "search your deck for Faerie Love Spell or another Faerie card, reveal it, put it into your hand, then shuffle" {
+        return Some(vec![Effect::SearchNamedOrSubtype {
+            card_name: "Faerie Love Spell".into(),
+            subtype: "Faerie".into(),
+        }]);
+    }
+
+    // Return Faerie Love Spell from discard
+    if s == "you may return Faerie Love Spell from your discard pile to your hand"
+        || s == "you may return a Faerie Love Spell from your discard pile to your hand"
+    {
+        return Some(vec![Effect::ReturnNamedFromDiscard {
+            card_name: "Faerie Love Spell".into(),
+            bonus_life: 0,
+            fallback: vec![],
+        }]);
+    }
+
+    // Ready target Land you control
+    if s == "ready target Land you control" {
+        return Some(vec![Effect::ReadyTarget {
+            target: TargetSpec::FriendlyLand,
+        }]);
+    }
+
+    // Can't attack / block variants
+    if s == "Target enemy soldier can't attack or block until end of turn" {
+        return Some(vec![Effect::PreventAttackOrBlock {
+            target: TargetSpec::EnemySoldier,
+        }]);
+    }
+    if s == "target enemy soldier can't attack until the end of your next turn" {
+        return Some(vec![Effect::PreventAttackUntilEndOfTurn {
+            target: TargetSpec::EnemySoldier,
+        }]);
+    }
+    if let Some(n) = strip_prefix_suffix(
+        s,
+        "Target enemy soldier with Attack ",
+        " or less can't attack until end of turn",
+    )
+    .and_then(|x| x.parse::<u32>().ok())
+    {
+        return Some(vec![Effect::PreventAttackUntilEndOfTurn {
+            target: TargetSpec::EnemySoldierMaxAttack(n),
+        }]);
+    }
+    if s == "Target enemy soldier can't block this turn" {
+        return Some(vec![Effect::PreventBlockThisTurn {
+            target: TargetSpec::EnemySoldier,
+        }]);
+    }
+
+    // Return up to three target enemy soldiers to their owners' hands
+    if s == "Return up to three target enemy soldiers to their owners' hands" {
+        return Some(vec![Effect::ReturnToHand {
+            target: TargetSpec::UpToEnemySoldiers(3),
+        }]);
+    }
+
+    // Scry semicolon variant
+    if let Some(n) = strip_prefix_suffix(
+        s,
+        "Look at the top ",
+        " cards of your deck; put one into your hand and the rest on the bottom in any order",
+    )
+    .and_then(|x| x.parse::<u32>().ok())
+    {
+        return Some(vec![Effect::Scry {
+            count: n,
+            to_hand: 1,
+            keep_on_top: false,
+        }]);
     }
 
     // Night
@@ -1229,7 +1630,7 @@ fn parse_single_effect(s: &str) -> Option<Vec<Effect>> {
             freeze: false,
         }]);
     }
-    if s == "tap up to two target enemy soldiers" {
+    if s == "tap up to two target enemy soldiers" || s == "Tap up to two target enemy soldiers" {
         return Some(vec![Effect::TapTarget {
             target: TargetSpec::UpToEnemySoldiers(2),
             freeze: false,
@@ -1422,11 +1823,13 @@ fn try_parse_create_tokens(s: &str) -> Option<Effect> {
 
     let tapped = after_fac.contains("that enter play tapped");
     let has_rush = after_fac.contains("with Rush");
-    let keywords = if has_rush {
-        vec![Keyword::Rush]
-    } else {
-        vec![]
-    };
+    let mut keywords = Vec::new();
+    if has_rush {
+        keywords.push(Keyword::Rush);
+    }
+    if after_fac.contains("with Skyborne") {
+        keywords.push(Keyword::Skyborne);
+    }
 
     let subtypes = if after_fac.starts_with("Goblin") {
         vec!["Goblin".into()]
@@ -1436,6 +1839,8 @@ fn try_parse_create_tokens(s: &str) -> Option<Effect> {
         vec!["Human".into(), "Foot Soldier".into()]
     } else if after_fac.starts_with("Undead") {
         vec!["Undead".into()]
+    } else if after_fac.starts_with("Faerie") {
+        vec!["Faerie".into()]
     } else {
         vec![]
     };
@@ -1480,6 +1885,15 @@ fn try_parse_buff(body: &str) -> Option<Effect> {
             keyword: kw,
         });
     }
+    if let Some(rest) = body.strip_prefix("Faeries you control ") {
+        let (atk, hp, kw) = parse_buff_verb(rest)?;
+        return Some(Effect::BuffAll {
+            filter: SoldierFilter::FriendlySubtypes(vec!["Faerie".into()]),
+            atk,
+            hp,
+            keyword: kw,
+        });
+    }
     if let Some(rest) = body.strip_prefix("Shadow soldiers you control ") {
         let (atk, hp, kw) = parse_buff_verb(rest)?;
         return Some(Effect::BuffAll {
@@ -1509,6 +1923,19 @@ fn try_parse_buff(body: &str) -> Option<Effect> {
         ),
         ("Target Shadow soldier ", TargetSpec::ShadowSoldier),
         ("Target soldier ", TargetSpec::AnySoldier),
+        (
+            "Target Faerie ",
+            TargetSpec::FriendlySubtypeSoldier("Faerie".into()),
+        ),
+        (
+            "Another target Faerie you control ",
+            TargetSpec::OtherFriendlySubtypeSoldier("Faerie".into()),
+        ),
+        (
+            "another target Faerie you control ",
+            TargetSpec::OtherFriendlySubtypeSoldier("Faerie".into()),
+        ),
+        ("target enemy soldier ", TargetSpec::EnemySoldier),
         (
             "Up to two target soldiers you control ",
             TargetSpec::UpToFriendlySoldiers(2),
@@ -1560,12 +1987,17 @@ fn parse_buff_verb(s: &str) -> Option<(i32, i32, Option<Keyword>)> {
         return parse_stat_and_keyword(rest);
     }
     if let Some(rest) = s.strip_prefix("gains ").or_else(|| s.strip_prefix("gain ")) {
-        let (kw_str, after) = rest
+        if let Some((kw_str, after)) = rest
             .split_once(" and gets ")
-            .or_else(|| rest.split_once(" and get "))?;
-        let kw = Keyword::parse(kw_str)?;
-        let (atk, hp) = parse_stat_delta(after)?;
-        return Some((atk, hp, Some(kw)));
+            .or_else(|| rest.split_once(" and get "))
+        {
+            let kw = Keyword::parse(kw_str)?;
+            let (atk, hp) = parse_stat_delta(after)?;
+            return Some((atk, hp, Some(kw)));
+        }
+        if let Some(kw) = Keyword::parse(rest) {
+            return Some((0, 0, Some(kw)));
+        }
     }
     None
 }
@@ -1574,6 +2006,7 @@ fn parse_stat_and_keyword(s: &str) -> Option<(i32, i32, Option<Keyword>)> {
     if let Some((left, kw_str)) = s
         .split_once(" and gains ")
         .or_else(|| s.split_once(" and has "))
+        .or_else(|| s.split_once(" and have "))
         .or_else(|| s.split_once(" and "))
     {
         if let Some(kw) = Keyword::parse(kw_str) {
