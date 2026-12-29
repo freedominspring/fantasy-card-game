@@ -1,17 +1,20 @@
 //! Smart Determinized MCTS (Information Set MCTS) & heuristic AI opponents,
-//! campaign deck-building, and headless self-play balance simulation.
+//! constructed & campaign deck-building, and parallel headless self-play balance simulation.
 
 pub mod campaign_decks;
+pub mod deckbuilder;
 pub mod eval;
 pub mod mcts;
 pub mod sim;
 
 pub use campaign_decks::build_campaign_opponent_deck;
+pub use deckbuilder::{build_constructed_deck, score_card_for_constructed};
 pub use eval::evaluate_state;
 pub use mcts::{choose_action, choose_heuristic_action, determinize, Difficulty, MctsConfig};
 pub use sim::{
-    play_match, run_faction_balance_report, run_mcts_vs_heuristic_benchmark, AiStrengthReport,
-    FactionBalanceRow,
+    play_match, run_constructed_faction_balance, run_faction_balance_report,
+    run_mcts_vs_heuristic_benchmark, run_pair_balance_report, run_parallel_round_robin,
+    summarize_deck_cards, AiStrengthReport, CardAttribution, FactionBalanceRow, PairBalanceRow,
 };
 
 #[cfg(test)]
@@ -25,6 +28,26 @@ mod tests {
     fn load_db() -> CardDatabase {
         let json = include_str!("../../../data/cards.json");
         CardDatabase::from_json(json).expect("data/cards.json must load cleanly")
+    }
+
+    #[test]
+    fn constructed_decks_are_valid_for_all_factions_and_pairs() {
+        let db = load_db();
+        for f in Faction::FIVE {
+            let d = build_constructed_deck(&db, &[f]);
+            assert!(validate_deck(&db, &d).is_ok(), "Mono {:?} invalid", f);
+        }
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                let d = build_constructed_deck(&db, &[Faction::FIVE[i], Faction::FIVE[j]]);
+                assert!(
+                    validate_deck(&db, &d).is_ok(),
+                    "Pair {:?}/{:?} invalid",
+                    Faction::FIVE[i],
+                    Faction::FIVE[j]
+                );
+            }
+        }
     }
 
     #[test]
@@ -57,7 +80,6 @@ mod tests {
         let mut rng = GameRng::new(99);
         let det = determinize(&state, PlayerId::P0, &mut rng);
 
-        // Viewer's own hand is untouched; opponent's hand/deck counts are preserved
         assert_eq!(det.players[0].hand, state.players[0].hand);
         assert_eq!(det.players[1].hand.len(), state.players[1].hand.len());
         assert_eq!(det.players[1].deck.len(), state.players[1].deck.len());

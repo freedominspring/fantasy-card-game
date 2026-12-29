@@ -16,8 +16,8 @@ use fcg_core::deck::{validate_deck, DECK_SIZE};
 use fcg_core::rng::GameRng;
 
 /// Fixed power-score band for the 23 non-basic cards in every randomized starter deck.
-pub const STARTER_POWER_MIN: f64 = 24.0;
-pub const STARTER_POWER_MAX: f64 = 36.0;
+pub const STARTER_POWER_MIN: f64 = 28.5;
+pub const STARTER_POWER_MAX: f64 = 33.5;
 
 /// Output of generating a fresh install's starter deck.
 #[derive(Debug, Clone)]
@@ -36,17 +36,26 @@ pub fn card_starter_power(card: &CardDef) -> f64 {
     let rarity_base = match card.rarity {
         Rarity::Basic => 0.0,
         Rarity::Folk => 1.0,
-        Rarity::Choice => 1.35,
+        Rarity::Choice => 1.32,
         Rarity::Renowned => 1.85,
         Rarity::Crown => 2.5,
     };
-    let kw_bonus = (card.keywords.len() as f64) * 0.12;
+    let kw_bonus = (card.keywords.len() as f64) * 0.15;
     let cost_n = card.cost.total(1) as f64;
     let stat_bonus = match (card.attack, card.health) {
         (Some(a), Some(h)) if cost_n > 0.0 => {
-            ((a + h) as f64 / (2.0 * cost_n + 1.0)).clamp(0.5, 1.3) * 0.25
+            // Weight Attack 1.4x vs Health 0.85x so low-Attack walls aren't overvalued
+            ((a as f64 * 1.4 + h as f64 * 0.85) / (2.2 * cost_n + 1.0)).clamp(0.4, 1.4) * 0.45
         }
-        _ => 0.15,
+        _ => {
+            if is_interaction_spell(card) {
+                0.38
+            } else if card.rules_text.to_lowercase().contains("bearer gets +") {
+                0.42
+            } else {
+                0.15
+            }
+        }
     };
     rarity_base + kw_bonus + stat_bonus
 }
@@ -129,6 +138,7 @@ pub fn generate_starter_deck(
             && c.rarity != Rarity::Renowned
             && c.card_type != CardType::Land
             && is_castable_in_factions(c, &factions)
+            && (factions.len() == 1 || c.cost.pips.len() <= 1)
             && collection.remaining_mint_supply(db, set_id, &c.id) > 0
             && (c.factions.iter().any(|f| factions.contains(f))
                 || c.factions == vec![Faction::Colorless])
@@ -143,7 +153,10 @@ pub fn generate_starter_deck(
         .all()
         .iter()
         .filter(|c| {
-            eligible(c) && c.card_type == CardType::Soldier && (3..=4).contains(&c.cost.total(1))
+            eligible(c)
+                && c.card_type == CardType::Soldier
+                && (3..=4).contains(&c.cost.total(1))
+                && c.attack.unwrap_or(0) >= 2
         })
         .collect();
     let mut soldiers_high: Vec<&CardDef> = db
@@ -220,16 +233,60 @@ pub fn generate_starter_deck(
         push_from(&soldiers_mid, need, 3, &mut non_basics);
     }
 
-    // 4. Nudge into [STARTER_POWER_MIN, STARTER_POWER_MAX] if needed
+    // 4. Nudge into [STARTER_POWER_MIN, STARTER_POWER_MAX] (both high and low)
     let mut power: f64 = non_basics.iter().map(|c| card_starter_power(c)).sum();
-    if power > STARTER_POWER_MAX {
-        // Swap highest-power Choice card for a lower-power Folk soldier
-        let folk_pool: Vec<&CardDef> = soldiers_low
+    if power < STARTER_POWER_MIN {
+        let mut choice_pool: Vec<&CardDef> = soldiers_low
             .iter()
             .chain(soldiers_mid.iter())
             .copied()
+            .filter(|c| c.rarity == Rarity::Choice)
+            .collect();
+        choice_pool.sort_by(|a, b| {
+            card_starter_power(b)
+                .partial_cmp(&card_starter_power(a))
+                .unwrap()
+        });
+        for &replacement in &choice_pool {
+            if power >= STARTER_POWER_MIN {
+                break;
+            }
+            if non_basics.iter().filter(|x| x.id == replacement.id).count() >= 2 {
+                continue;
+            }
+            if let Some((idx, _)) = non_basics
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.card_type == CardType::Soldier)
+                .min_by(|(_, a), (_, b)| {
+                    card_starter_power(a)
+                        .partial_cmp(&card_starter_power(b))
+                        .unwrap()
+                })
+            {
+                let old_p = card_starter_power(non_basics[idx]);
+                let new_p = card_starter_power(replacement);
+                if new_p > old_p {
+                    non_basics[idx] = replacement;
+                    power = power - old_p + new_p;
+                }
+            }
+        }
+    }
+    if power > STARTER_POWER_MAX {
+        // Swap highest-power Choice card for a lower-power Folk soldier
+        let mut folk_pool: Vec<&CardDef> = soldiers_low
+            .iter()
+            .chain(soldiers_mid.iter())
+            .chain(soldiers_high.iter())
+            .copied()
             .filter(|c| c.rarity == Rarity::Folk)
             .collect();
+        folk_pool.sort_by(|a, b| {
+            card_starter_power(a)
+                .partial_cmp(&card_starter_power(b))
+                .unwrap()
+        });
         for &replacement in &folk_pool {
             if power <= STARTER_POWER_MAX {
                 break;
@@ -240,7 +297,50 @@ pub fn generate_starter_deck(
             if let Some((idx, _)) = non_basics
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.rarity == Rarity::Choice && c.card_type == CardType::Soldier)
+                .filter(|(_, c)| c.card_type == CardType::Soldier)
+                .max_by(|(_, a), (_, b)| {
+                    card_starter_power(a)
+                        .partial_cmp(&card_starter_power(b))
+                        .unwrap()
+                })
+            {
+                let old_p = card_starter_power(non_basics[idx]);
+                let new_p = card_starter_power(replacement);
+                if new_p < old_p {
+                    non_basics[idx] = replacement;
+                    power = power - old_p + new_p;
+                }
+            }
+        }
+    }
+
+    if power > STARTER_POWER_MAX {
+        let mut folk_spells: Vec<&CardDef> = other_spells
+            .iter()
+            .chain(relics.iter())
+            .copied()
+            .filter(|c| c.rarity == Rarity::Folk)
+            .collect();
+        folk_spells.sort_by(|a, b| {
+            card_starter_power(a)
+                .partial_cmp(&card_starter_power(b))
+                .unwrap()
+        });
+        for &replacement in &folk_spells {
+            if power <= STARTER_POWER_MAX {
+                break;
+            }
+            if non_basics.iter().filter(|x| x.id == replacement.id).count() >= 3 {
+                continue;
+            }
+            if let Some((idx, _)) = non_basics
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.rarity == Rarity::Choice
+                        && c.card_type == replacement.card_type
+                        && !is_interaction_spell(c)
+                })
                 .max_by(|(_, a), (_, b)| {
                     card_starter_power(a)
                         .partial_cmp(&card_starter_power(b))
