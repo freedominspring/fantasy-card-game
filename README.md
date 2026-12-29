@@ -16,7 +16,13 @@ Version 0.8.0 uses Bevy to animate the hand, battlefield, spells, combat, pack r
 The menu, board and typefaces are embedded in the client. The [card pack](art/README.md) provides all 1,000 faces separately for local builds. The Windows and Android release packages include the pack.
 
 ## Download
-Pre-built **Android (`.apk`)** and **Windows x64 (`.zip`)** releases (with `SHA256SUMS.txt`) are published on the **[GitHub Releases](https://github.com/freedominspring/fantasy-card-game/releases)** page.
+Open [GitHub Releases](https://github.com/freedominspring/fantasy-card-game/releases) and choose the newest test build. Back up existing saves before updating.
+
+- **Android ARM64** — install the file ending in `-android.apk`.
+- **Windows x64 installer** — extract `-windows-setup.zip` and run `FantasyCardGame-Setup.exe`. This installs the game for your Windows account.
+- **Windows x64 portable** — extract the entire `-windows-x64.zip` and run `fantasy-card-game.exe`.
+
+Each includes all 1,000 cards. The separate `-cards.zip` is for source builds. Verify downloads against `SHA256SUMS.txt`. Use matching builds for LAN play. These pre-releases use an Android test key and an unsigned Windows installer. Android can reject an update from an older signing key. Uninstalling may erase progress.
 
 ## Quick Start
 

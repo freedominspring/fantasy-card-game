@@ -9,6 +9,17 @@ if [[ "${1:-$VERSION}" != "$VERSION" ]] || ! grep -Fq "android:versionName=\"$VE
     echo "Release, Cargo and Android versions must agree." >&2
     exit 1
 fi
+# Published 0.8.0 uses Android versionCode 9. Workflow run numbers increase
+# across source version bumps, including multiple builds of the same version.
+version_args=()
+if [[ -n "${FCG_BUILD_NUMBER:-}" ]]; then
+    if [[ ! "$FCG_BUILD_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]]; then
+        echo "Expected a positive workflow run number" >&2
+        exit 1
+    fi
+    VERSION="$VERSION-build.$FCG_BUILD_NUMBER"
+    version_args=(--replace-version --version-code "$((9 + FCG_BUILD_NUMBER))" --version-name "$VERSION")
+fi
 ART_SRC_DIR="${ART_SRC_DIR:-$REPO_DIR/art/cards}"
 OUT_DIR="${OUT_DIR:-$REPO_DIR/../fantasy-card-game-builds}"
 mkdir -p "$OUT_DIR"
@@ -27,6 +38,7 @@ NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
 echo "Checking all card faces"
 node art/check.mjs "$ART_SRC_DIR"
+(cd "$ART_SRC_DIR" && sha256sum --check --quiet "$REPO_DIR/art/SHA256SUMS")
 mkdir -p "$WIN_STAGE/data" "$WIN_STAGE/assets/cards" "$APK_STAGE/lib/arm64-v8a"
 cp "$ART_SRC_DIR"/*.webp "$WIN_STAGE/assets/cards/"
 (cd "$WIN_STAGE" && zip -q -0 -r "$STAGE/$PREFIX-cards.zip" assets)
@@ -50,6 +62,9 @@ For LAN play or trades, use the same game version on both devices.
 EOF
 (cd "$WIN_STAGE" && zip -q -r "$STAGE/$PREFIX-windows-x64.zip" .)
 
+echo "Building offline Windows installer"
+./scripts/package_windows_setup.sh "$STAGE/$PREFIX-windows-x64.zip" "$STAGE/$PREFIX-windows-setup.zip"
+
 echo "Building Android arm64"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android34-clang"
 export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android34-clang"
@@ -69,7 +84,7 @@ node art/launcher.mjs "$APK_STAGE/res/drawable-xhdpi"
 "$BUILD_TOOLS/aapt2" link -o "$APK_STAGE/unaligned.apk" \
     -I "$ANDROID_HOME/platforms/android-34/android.jar" \
     --manifest android/AndroidManifest.xml -A "$WIN_STAGE/assets" \
-    --min-sdk-version 26 --target-sdk-version 34 "$APK_STAGE/resources.zip"
+    "${version_args[@]}" --min-sdk-version 26 --target-sdk-version 34 "$APK_STAGE/resources.zip"
 # With Build Tools 34, compress and extract native libraries at install
 # time so 16 KiB-page devices do not mmap a 4 KiB-aligned ZIP entry.
 (cd "$APK_STAGE" && zip -q -6 -r unaligned.apk lib/ licenses/)
@@ -100,6 +115,10 @@ for suffix in ("-windows-x64.zip", "-android.apk", "-cards.zip"):
             if archive.read("assets/cards/" + path.name) != path.read_bytes():
                 raise ValueError(f"Wrong image in {suffix}: {path.name}")
 PY
-(cd "$STAGE" && sha256sum "$PREFIX-android.apk" "$PREFIX-windows-x64.zip" "$PREFIX-cards.zip" > SHA256SUMS.txt)
-mv "$STAGE/$PREFIX-android.apk" "$STAGE/$PREFIX-windows-x64.zip" "$STAGE/$PREFIX-cards.zip" "$STAGE/SHA256SUMS.txt" "$OUT_DIR/"
+(
+    cd "$STAGE"
+    files=("$PREFIX-android.apk" "$PREFIX-windows-setup.zip" "$PREFIX-windows-x64.zip" "$PREFIX-cards.zip")
+    sha256sum "${files[@]}" > SHA256SUMS.txt
+    mv "${files[@]}" SHA256SUMS.txt "$OUT_DIR/"
+)
 cat "$OUT_DIR/SHA256SUMS.txt"

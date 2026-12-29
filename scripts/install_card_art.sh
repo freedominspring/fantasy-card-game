@@ -2,7 +2,9 @@
 # Install the matching release pack locally without changing an existing collection.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+# Fetch a published, immutable input even when building a newer game version.
+# Change this pin and art/SHA256SUMS together when the artwork changes.
+version="${FCG_ART_VERSION:-0.8.0}"
 name="fantasy-card-game-v$version-cards.zip"
 mkdir -p assets
 stage="$(mktemp -d assets/.art-XXXXXXXX)"
