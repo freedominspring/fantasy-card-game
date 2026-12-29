@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-28
+### Added
+- **Bevy 0.15 + `gilrs` Graphical Client (`fcg-client --features gui --bin fantasy-card-game`):** Playable singleplayer matches vs. Easy/Normal/Hard AI across Portrait Phone, Landscape Phone, Android TV (5% overscan safe area), and Desktop layouts; unified Touch, Mouse/Keyboard, Xbox/Android Gamepad (`gilrs`), and TV Remote controls; runtime card art loader from local `assets/cards/` (excluded from Git) with faction-colored placeholders; and headless `--smoke-test` mode.
+- **100%-Coverage Move Animations & Procedural SFX (`anim.rs`, `audio.rs`, `data/sfx.json`):** Expanded `GameEvent` to cover every gameplay and progression event; mapped every variant to both a visual animation and an sfxr-style procedurally synthesized sound (distinct per-faction cast & attack flavors, zero audio binaries in Git), enforced by an automated coverage unit test; added Master/SFX/Music volume sliders and Mute toggle.
+- **Victory / Defeat / Draw Screen & Pure `MatchStats` (`fcg-core/src/stats.rs`, `screens.rs`):** Celebratory finale & fanfare SFX with full engine-log statistics (duration, turns, damage dealt/taken, per-turn life graph, cards played by type, soldiers lost/destroyed, spells cast, Crystal stored/spent, largest hit, MVP card, XP + level-up bar, booster-timer progress) and Rematch / Continue Campaign / Back to Menu navigation.
+- **Credits Screen (`credits.rs`, `data/credits.json`):** Displays *"By Melodium House"*, *"MelodiumHouse.com"* (opens browser on Windows/Android, text-only on Android TV), *"MIT License — © 2026 Melodium House"*, and open-source attributions (Bevy, gilrs, serde, rand, sha2, thiserror, Cinzel/Alegreya OFL fonts).
+- **Windows x64 Portable Build & Android TV Leanback Manifest:** Cross-compiled `fantasy-card-game.exe` (`x86_64-pc-windows-gnu`) packaged as a portable `.zip` with `README.txt`, `LICENSE`, and `SHA256SUMS.txt`, plus `android/AndroidManifest.xml` with `LEANBACK_LAUNCHER` and Melodium House metadata.
+
 ## [0.4.0] - 2026-12-28
 ### Added
 - **Fair Hard MCTS Balance Benchmark (`fcg-ai`):** Added AI-constructed mono & dual-faction deckbuilder (`deckbuilder.rs`), parallel 8-core round-robin runner (`sim.rs`), and CLI subcommands (`balance`, `pair-balance`, `starter-balance`).

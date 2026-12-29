@@ -31,9 +31,18 @@
 
 ---
 
+### `v0.5.0` — Graphical Bevy Client, Procedural SFX/Animations, Victory/Stats, Credits & Windows Build (`feat/bevy-client-and-builds`)
+- Wired `fcg-client` to **Bevy 0.15 + `gilrs`** (`--features gui --bin fantasy-card-game`) with Main Menu, Singleplayer Match vs. Easy/Normal/Hard AI, Portrait/Landscape/Android TV/Desktop layouts, runtime card art loading from local `assets/cards/` (with placeholders), and Touch + Mouse/KB + Xbox/Android Gamepad + TV Remote support.
+- Added **100%-coverage `GameEvent` -> Animation (`anim.rs`) + Procedural SFX (`audio.rs`, `data/sfx.json`)** with per-faction cast/attack flavors, Master/SFX/Music sliders + Mute, and an automated coverage test.
+- Added pure, testable **`MatchStats`** (`fcg-core/src/stats.rs`) and **Victory / Defeat / Draw screen** with fanfare SFX, life graph, MVP card, XP/level-up bar, booster timer progress, and Rematch / Continue Campaign / Back to Menu navigation.
+- Added data-driven **Credits screen** (`data/credits.json`: *"By Melodium House"*, *MelodiumHouse.com*, MIT attribution, open-source crate & font licenses; browser open on Windows/Android, text-only on Android TV).
+- Added Android Leanback TV manifest (`android/AndroidManifest.xml`), cross-compiled portable **Windows x64 `.zip`** (`x86_64-pc-windows-gnu`), and published pre-release with `SHA256SUMS.txt` on GitHub Releases.
+
+---
+
 ## Next Milestone
 
-### `v0.5.0` — Graphical Bevy Client, Procedural SFX/Animations, Victory/Stats & Credits Screens, Windows `.exe` & Android `.apk`
+### `v0.6.0` — Android `.apk` Packaging (NDK/SDK CI), Deck Builder, Booster Opener & LAN Lobby UI
 - Wire `fcg-client` to **Bevy** + `gilrs` rendering the `GameEvent` animation stream, 750×1050 framed WebP card art, hover/long-press card inspector, and animated stack/combat lanes.
 - Build Deck Builder, Booster Pack Opener, Campaign Map, and LAN Duel/Trade Lobby screens with full Touch, Gamepad, and Mouse & Keyboard support.
 - Package signed **Windows x86_64 `.exe`** and **Android `.apk`** (with Leanback Android TV manifest & banner) via GitHub Actions.
