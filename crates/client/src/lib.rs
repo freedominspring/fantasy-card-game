@@ -14,8 +14,10 @@ pub mod app;
 pub mod audio;
 pub mod credits;
 pub mod input;
+pub mod lan_session;
 pub mod layout;
 pub mod platform;
+pub mod profile;
 pub mod screens;
 
 use crate::anim::{event_to_animation, ActiveAnimation};
@@ -234,7 +236,11 @@ mod tests {
             42,
             ProgressionSnapshot::default(),
         );
-        let mut vs = VictoryScreenState::new(stats, Difficulty::Normal);
+        let mut vs = VictoryScreenState::new(
+            stats,
+            Difficulty::Normal,
+            crate::screens::MatchMode::QuickAi(Difficulty::Normal),
+        );
         assert_eq!(vs.selected_button(), VictoryButton::Rematch);
         vs.move_focus(1);
         assert_eq!(vs.selected_button(), VictoryButton::ContinueCampaign);
