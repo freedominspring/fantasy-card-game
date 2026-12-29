@@ -56,17 +56,7 @@ cargo run --release -p fcg-cli -- starter-balance 10
 ```
 
 ### Platform Builds (Windows & Android)
-- **Windows x86_64:**
-  ```bash
-  cargo build --workspace --release --target x86_64-pc-windows-msvc
-  ```
-- **Android APK (next milestone `v0.4.0` with Bevy):**
-  ```bash
-  rustup target add aarch64-linux-android
-  cargo install cargo-apk # or xbuild / cargo-mobile2
-  # Set ANDROID_HOME and ANDROID_NDK_ROOT, then:
-  cargo apk build -p fcg-client --release
-  ```
+See [the packaging guide](../art/README.md) for prerequisites and instructions to build the Windows installer, portable game, Android APK and standalone card pack together. Run `./scripts/package_windows_setup.sh path/to/portable.zip path/to/windows-setup.zip` to make just the installer from a matching portable package.
 
 ---
 
@@ -94,19 +84,16 @@ cargo run --release -p fcg-cli -- starter-balance 10
 
 ---
 
-## 3. How to Cut a Release
+## 3. Automatic game releases
 
-1. Create a feature branch, make focused conventional commits (`feat:`, `fix:`, `test:`, `docs:`, `chore:`), and squash any fixups.
-2. Bump `version` in root `Cargo.toml`.
-3. Update `CHANGELOG.md`, `docs/ROADMAP.md`, and `docs/DECISIONS.md` (if new decisions were made).
-4. Run `./scripts/ci-check.sh` — formatting, Clippy (`-D warnings`), and all tests must be 100% green.
-5. Merge into `main` with `--no-ff`, create an annotated SemVer tag, and push:
-   ```bash
-   git checkout main
-   git merge --no-ff feat/<branch> -m "merge: feat/<branch> for v0.X.0"
-   git tag -a v0.X.0 -m "v0.X.0: <concise milestone summary>"
-   git push origin main feat/<branch> --tags
-   ```
+[Publish game builds](../.github/workflows/release.yml) runs when game code, dependencies, artwork inputs, Android files or data change on `main`. It also supports **Actions → Publish game builds → Run workflow** on `main` for a manual rebuild. Documentation and packaging-only edits do not trigger a duplicate game release.
+
+1. Work on a topic branch and run `./scripts/ci-check.sh`. For a version bump, update the workspace version, lockfile, Android version name and changelog together.
+2. For a new art pack, publish the input ZIP first, then update the version pin in `scripts/install_card_art.sh` and the 1,000 hashes in `art/SHA256SUMS` together. Reusing the last published pack lets the workflow build a new version before its own release exists.
+3. Merge with `--no-ff`. Actions checks the game, builds both platforms, tests the installed game on Windows and signs the APK on a separate runner. Each pre-release uses `v<version>-build.<run number>` and Android version code `10 + run number`. Keep this workflow's run numbering continuous so Android upgrades remain possible.
+4. The workflow uploads the APK, Windows setup ZIP, portable ZIP, card pack and checksums to a draft before publishing. Re-run a failed job to finish an interrupted upload. Existing public releases remain intact.
+
+The repository Actions secret `FCG_ANDROID_DEBUG_KEYSTORE_B64` holds the base64-encoded v0.8.0 test keystore. Keep a private backup. The release job checks the signing certificate and stops if the secret is missing or different. Never commit the keystore or publish it as a build artifact. Store distribution requires a separate production signing process.
 
 ---
 

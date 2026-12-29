@@ -1,10 +1,10 @@
 # Card faces
 
-The portable ZIP and APK carry their own assets. The separate card pack uses the same `assets/cards/0001.webp` through `assets/cards/1000.webp` paths as a desktop checkout. Each face measures 375 × 525 pixels. Git stores the composer, the audit notes and the SHA-256 manifest. Artwork is distributed in release assets.
+The Windows installer, portable ZIP and APK carry their own assets. The separate card pack uses the same `assets/cards/0001.webp` through `assets/cards/1000.webp` paths as a desktop checkout. Each face measures 375 × 525 pixels. Git stores the composer, the audit notes and the SHA-256 manifest. Artwork is distributed in release assets.
 
 ## Install the pack
 
-From the repository root, run `./scripts/install_card_art.sh` with GitHub CLI and Python 3. If you downloaded the matching pack yourself, run `./scripts/install_card_art.sh /path/to/fantasy-card-game-v0.8.0-cards.zip`. Drafts require repository write access. The installer checks the full pack before writing any files, preserves matching files and refuses to overwrite different art.
+From the repository root, run `./scripts/install_card_art.sh` with GitHub CLI and Python 3. If you downloaded the matching pack yourself, run `./scripts/install_card_art.sh /path/to/fantasy-card-game-v0.8.0-cards.zip`. The script pins the published artwork independently of the game version. The installer checks the full pack before writing any files, preserves matching files and refuses to overwrite different art.
 
 Run the desktop client from the repository root or point `FCG_ART_DIR` at the folder containing the WebP files. You can run without artwork to work on game logic.
 
@@ -24,11 +24,13 @@ Batch input in `art/sheets/` supports four columns in reading order. Name a shee
 
 ## Build a pre-release
 
-Install MinGW-w64, zip, Java, Android SDK platform 34, Build Tools 34.0.0, NDK 27.2.12479018 and both Rust targets. Export `ANDROID_HOME` and `ANDROID_NDK_HOME`. Use a Linux x64 machine. The build script generates a local debug key if one does not exist in the output directory. Keep that key private and outside the repository. A test APK signed by a different key cannot update an existing installation. Use another device or Android profile for testing if an upgrade is rejected. Removing the old app can erase its saves.
+Install MinGW-w64, NSIS 3.09 or later, zip, Java 17, Python 3, Node 20 or later, Liberation Serif, Android SDK platform 34, Build Tools 34.0.0, NDK 27.2.12479018 and both Rust targets. Export `ANDROID_HOME` and `ANDROID_NDK_HOME`. Use a Linux x64 machine. The build script generates a local debug key if one does not exist in the output directory. Keep that key private and outside the repository. A test APK signed by a different key cannot update an existing installation. Use another device or Android profile for testing if an upgrade is rejected. Removing the old app can erase its saves.
 
 ```sh
 rustup target add x86_64-pc-windows-gnu aarch64-linux-android
+npm ci --prefix art
+./scripts/install_card_art.sh
 ART_SRC_DIR="$PWD/assets/cards" ./scripts/package_release.sh
 ```
 
-The script verifies and copies the finished files without recompression. It checks all 3,000 packaged face entries across the APK, Windows ZIP and standalone card pack, then writes checksums to `SHA256SUMS.txt`. Override the output folder with `OUT_DIR`. For separate Cargo caches use `WIN_TARGET` and `ANDROID_TARGET`.
+The script verifies and copies the finished files without recompression. It checks all 3,000 packaged face entries across the APK, Windows ZIP and standalone card pack, builds the per-user Windows installer from the portable package and writes checksums for all four files to `SHA256SUMS.txt`. Override the output folder with `OUT_DIR`. For separate Cargo caches use `WIN_TARGET` and `ANDROID_TARGET`.
