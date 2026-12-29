@@ -72,6 +72,8 @@ pub enum Condition {
     OpponentMoreLifeOrHand,
     /// Forward-compatible condition for the upcoming Crystal mechanic.
     ControlsCrystalsAtLeast(u32),
+    HasNoCrystals,
+    CardInDiscard(String),
 }
 
 /// Filter selecting a group of Soldiers on the battlefield.
@@ -86,6 +88,7 @@ pub enum SoldierFilter {
     FriendlyFaction(Faction),
     OtherFriendlyFaction(Faction),
     OtherFriendlySubtypes(Vec<String>),
+    FriendlySubtypes(Vec<String>),
 }
 
 /// Specifies what target(s) a Spell or ability requires.
@@ -109,6 +112,10 @@ pub enum TargetSpec {
     AttackingSoldier,
     AttackingOrBlockingSoldier,
     OtherFriendlySubtypeSoldier(String),
+    FriendlySubtypeSoldier(String),
+    FriendlyLand,
+    UpToEnemySoldiers(u32),
+    NamedCardInDiscard(String),
     FriendlyFactionSoldier(Faction),
     SoldierOrPlayer,
     Opponent,
@@ -118,7 +125,6 @@ pub enum TargetSpec {
     DiscardFolkSoldier,
     DiscardSoldier,
     DiscardSubtype(String),
-    UpToEnemySoldiers(u32),
     UpToFriendlySoldiers(u32),
     /// Implicitly refers to the soldier that triggered an ability (e.g., blocked by Ice Stalker).
     TriggeringSoldier,
@@ -257,6 +263,42 @@ pub enum Effect {
     },
     /// Forward-compatible effect for the upcoming Crystal mechanic.
     GainCrystals(u32),
+    /// Spend 1 Crystal when casting a Spell to also execute this bonus effect.
+    Amplified(Box<Effect>),
+    /// Override the preceding damage effect's amount if Amplified.
+    AmplifiedDamageOverride(u32),
+    /// Conditional effect: if `condition` holds execute `then_effects`, else `else_effects`.
+    Conditional {
+        condition: Condition,
+        then_effects: Vec<Effect>,
+        else_effects: Vec<Effect>,
+    },
+    /// Return a specific named card from discard (with optional fallback effects if absent).
+    ReturnNamedFromDiscard {
+        card_name: String,
+        bonus_life: u32,
+        fallback: Vec<Effect>,
+    },
+    /// Search deck for a named card or any card of a subtype, put into hand, shuffle.
+    SearchNamedOrSubtype {
+        card_name: String,
+        subtype: String,
+    },
+    PreventAllDamageToPlayerThisTurn,
+    PreventAttackUntilEndOfTurn {
+        target: TargetSpec,
+    },
+    PreventBlockThisTurn {
+        target: TargetSpec,
+    },
+    StoreConditionalOnShadow {
+        if_shadow: u32,
+        otherwise: u32,
+    },
+    IfTargetSubtypeGainLife {
+        subtype: String,
+        life: u32,
+    },
 }
 
 /// Events that fire triggered abilities.
@@ -277,6 +319,10 @@ pub enum TriggerEvent {
     FriendlyFactionSoldierEnters(Faction),
     PlayRelic { once_per_turn: bool },
     EquipGear,
+    FriendlySubtypeEnters { subtype: String, exclude_self: bool },
+    BearerDealsCombatDamageToPlayer,
+    PlayAmplifiedSpell,
+    StoreCrystal { once_per_turn: bool },
 }
 
 /// A triggered ability attached to a permanent.
@@ -294,6 +340,7 @@ pub struct ActivatedCost {
     pub tap: bool,
     pub break_self: bool,
     pub build_phase_only: bool,
+    pub require_no_crystals: bool,
 }
 
 /// An activated ability on a Land, Soldier, or Relic.
@@ -334,6 +381,17 @@ pub enum StaticModifier {
         require_land: String,
     },
     VanguardWhileBlocking,
+    OtherFriendlyKeyword {
+        filter: SoldierFilter,
+        keyword: Keyword,
+    },
+    NightFriendlySubtypeBoost {
+        subtype: String,
+        atk: i32,
+        hp: i32,
+    },
+    MaxCrystalCap(u32),
+    AmplifiedSpellDiscount(u32),
 }
 
 /// Replacement effects that intercept a normal game event.

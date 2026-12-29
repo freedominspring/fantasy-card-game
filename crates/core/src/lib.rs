@@ -11,6 +11,7 @@ pub mod engine;
 pub mod rng;
 pub mod rules_parser;
 pub mod state;
+pub mod ux;
 
 #[cfg(test)]
 mod tests {
@@ -68,6 +69,7 @@ mod tests {
             summoning_sick: sick,
             skip_next_ready: false,
             cant_attack_or_block_turns: 0,
+            cant_block_this_turn: false,
             temp_attack: 0,
             temp_health: 0,
             temp_keywords: vec![],
@@ -676,5 +678,108 @@ mod tests {
             serde_json::to_string(&a).unwrap(),
             serde_json::to_string(&b).unwrap()
         );
+    }
+
+    #[test]
+    fn crystal_store_amplified_and_arena_ux_api_work() {
+        use crate::ux::{PhaseStops, TurnTimerConfig, TurnTimerState, TurnTimerStatus};
+
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        let dunes = db.get_by_name("Sand Dunes").unwrap().id.clone();
+        let l1 = put_permanent(&mut g, &db, PlayerId::P0, "Lands of Ice", false);
+        put_permanent(&mut g, &db, PlayerId::P0, "Lands of Ice", false);
+        put_permanent(&mut g, &db, PlayerId::P0, "Lands of Ice", false);
+        put_permanent(&mut g, &db, PlayerId::P0, "Sand Dunes", false);
+
+        // Auto-tap preview & manual tap + UndoManaTap
+        g.players[0].hand.push(dunes);
+        let preview = g.preview_auto_tap_for_hand_card(&db, PlayerId::P0, 0, 0);
+        assert!(preview.is_some());
+
+        g.apply_action(
+            &db,
+            Action::TapForEssence {
+                permanent_id: l1,
+                option_index: 0,
+                any_choice: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(g.players[0].essence.frost, 1);
+        assert!(g.permanent(l1).unwrap().tapped);
+
+        g.apply_action(&db, Action::UndoManaTap).unwrap();
+        assert_eq!(g.players[0].essence.frost, 0);
+        assert!(!g.permanent(l1).unwrap().tapped);
+        assert_eq!(
+            g.apply_action(&db, Action::UndoManaTap),
+            Err(RuleViolation::NothingToUndo)
+        );
+
+        // Crystal Store (capped at 3) and Amplified spell spending 1 Crystal
+        g.store_crystals(&db, PlayerId::P0, 5);
+        assert_eq!(g.players[0].crystals, 3);
+        let shatter = db.get_by_name("Shatter the Reserve").unwrap();
+        g.players[0].hand.clear();
+        g.players[0].hand.push(shatter.id.clone());
+        let hand_before = g.players[0].hand.len();
+        g.apply_action(
+            &db,
+            Action::CastSpell {
+                hand_index: 0,
+                chosen_x: 0,
+                mode: 0,
+                target: TargetChoice::None,
+            },
+        )
+        .unwrap();
+        // Shatter the Reserve spends 1 Crystal for Amplified, then executes 'Store 1' -> 3 - 1 + 1 = 3
+        assert_eq!(g.players[0].crystals, 3);
+        assert_eq!(g.players[0].hand.len(), hand_before - 1 + 2);
+
+        // Event stream was populated and drains cleanly
+        let events = g.drain_events();
+        assert!(!events.is_empty());
+        assert!(g.drain_events().is_empty());
+
+        // Smart auto-pass & full_control toggle
+        let stops = PhaseStops {
+            full_control: true,
+            ..Default::default()
+        };
+        assert!(!g.should_auto_pass(&db, PlayerId::P0, &stops));
+
+        // Turn timer / rope state machine
+        let mut timer = TurnTimerState::new(TurnTimerConfig {
+            normal_secs: 30,
+            rope_secs: 15,
+            max_extensions: 2,
+        });
+        assert!(matches!(
+            timer.tick(20),
+            TurnTimerStatus::Normal {
+                secs_until_rope: 10
+            }
+        ));
+        assert!(matches!(
+            timer.tick(15),
+            TurnTimerStatus::Roping { remaining_secs: 10 }
+        ));
+        assert!(matches!(
+            timer.tick(10),
+            TurnTimerStatus::Roping { remaining_secs: 15 }
+        ));
+        assert_eq!(timer.tick(15), TurnTimerStatus::TimedOut);
+
+        // Bulk AttackWithAll + NoBlocks
+        let orc = put_permanent(&mut g, &db, PlayerId::P0, "Orc Foot Soldiers", false);
+        g.phase = Phase::BattleDeclareAttackers;
+        g.priority_player = PlayerId::P0;
+        assert_eq!(g.legal_attackers(&db, PlayerId::P0), vec![orc]);
+        g.apply_action(&db, Action::AttackWithAll).unwrap();
+        assert_eq!(g.phase, Phase::BattleDeclareBlockers);
+        g.apply_action(&db, Action::NoBlocks).unwrap();
+        assert_eq!(g.players[1].life, 17);
     }
 }
