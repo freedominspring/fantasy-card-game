@@ -136,7 +136,7 @@ pub(super) fn build_quests_ui(root: &mut ChildBuilder, app: &GameAppState) {
     }
     root.spawn((
         Text::new(format!(
-            "Weekly track   {} / 100   ·   Resets Monday",
+            "Weekly track   {} / 100   |   Resets Monday",
             q.points
         )),
         TextColor(gold),

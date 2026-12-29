@@ -332,7 +332,7 @@ impl PlayerProfile {
     /// Format the supply cap label shown on every card face/inspector.
     pub fn format_supply_badge(&self, card: &CardDef) -> String {
         match card.supply_cap {
-            None => "Supply: Unlimited ∞".to_string(),
+            None => "Supply: Unlimited".to_string(),
             Some(cap) => {
                 let minted = self.collection.minted_count(BASE_SET_ID, &card.id);
                 let remaining = cap.saturating_sub(minted);

@@ -572,7 +572,7 @@ impl GameAppState {
                     let after = owned.saturating_sub(give) + receive;
                     let name = self.db.get(&id).map_or(id.as_str(), |c| &c.name);
                     let label = format!(
-                        "{name}   Give {give}   Receive {receive}   Owned {owned} → {after}"
+                        "{name}   Give {give}   Receive {receive}   Owned {owned} -> {after}"
                     );
                     spawn_btn(
                         row,

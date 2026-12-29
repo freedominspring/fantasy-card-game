@@ -315,7 +315,7 @@ fn build_saved(col: &mut ChildBuilder, app: &GameAppState) {
         row(col, |r| {
             label(
                 r,
-                format!("{}   ·   {} / 40 cards", saved.name, saved.cards.len()),
+                format!("{}   |   {} / 40 cards", saved.name, saved.cards.len()),
             );
             confirmation(r, ui, "Load", DeckPrompt::Load(i));
             button(r, "Rename", DeckAction::Show(DeckPanel::Rename(i)), false);
@@ -382,7 +382,7 @@ fn build_fill(col: &mut ChildBuilder, app: &GameAppState) {
     row(col, |r| {
         for (index, title) in ["Lands", "Soldiers", "Spells", "Relics"].iter().enumerate() {
             row(r, |controls| {
-                button(controls, "−", DeckAction::Adjust(index, -1), false);
+                button(controls, "-", DeckAction::Adjust(index, -1), false);
                 label(controls, format!("{title}  {}", ui.targets[index]));
                 button(controls, "+", DeckAction::Adjust(index, 1), false);
             });
@@ -702,13 +702,17 @@ pub(super) fn build_collection_ui(
             .with_children(|insp| {
                 insp.spawn((
                     Text::new(format!(
-                        "Selected: #{} {} ({:?}, Cost {}) — {} — {}",
+                        "Selected: #{} {} ({:?}, Cost {}) | {}{}",
                         card.id,
                         card.name,
                         card.card_type,
                         card.cost.total(0),
                         supply,
-                        card.rules_text
+                        if card.rules_text.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | {}", card.rules_text)
+                        }
                     )),
                     TextFont {
                         font_size: 13.0,
@@ -716,6 +720,13 @@ pub(super) fn build_collection_ui(
                     },
                     TextColor(Color::WHITE),
                 ));
+                spawn_btn(
+                    insp,
+                    "Inspect",
+                    UiAction::InspectCard(selected_id.clone()),
+                    Color::srgb(0.19, 0.30, 0.45),
+                    false,
+                );
                 if app.profile.deck_count(&selected_id) > 0 {
                     let locked = app.collection_ui.locked_ids.contains(&selected_id);
                     button(
@@ -745,7 +756,18 @@ pub(super) fn build_collection_ui(
                 );
             });
         }
-        // Card grid (each card shows its Supply Cap!)
+        // Use even rows of cards with the same gutters as the surrounding controls.
+        let pad = (app.viewport.0 * app.layout.safe_margin_ratio).max(12.);
+        let available = app.viewport.0 - 2. * pad;
+        let columns = if available >= 1020. {
+            6.
+        } else if available >= 660. {
+            4.
+        } else {
+            2.
+        };
+        let tile_width = (available / columns).floor() - 6.;
+        let art_width = (tile_width - 20.).clamp(60., 100.);
         col.spawn(Node {
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Wrap,
@@ -755,7 +777,7 @@ pub(super) fn build_collection_ui(
             for id in &page_ids {
                 if let Some(card) = app.db.get(id) {
                     let owned = if card.supply_cap.is_none() {
-                        "∞".to_string()
+                        "Unlimited".to_string()
                     } else {
                         owned_counts
                             .get(id)
@@ -772,11 +794,7 @@ pub(super) fn build_collection_ui(
                         Button,
                         UiAction::SelectCard(id.clone()),
                         Node {
-                            width: Val::Px(if app.viewport.0 < 700. {
-                                (app.viewport.0 * 0.5 - 24.).max(112.)
-                            } else {
-                                170.
-                            }),
+                            width: Val::Px(tile_width),
                             padding: UiRect::all(Val::Px(6.0)),
                             margin: UiRect::all(Val::Px(3.0)),
                             border: UiRect::all(Val::Px(if is_sel { 3.0 } else { 1.0 })),
@@ -792,15 +810,17 @@ pub(super) fn build_collection_ui(
                         }),
                     ))
                     .with_children(|tile| {
+                        // Keep hit targets still while a new page's WebP files decode.
+                        let slot = Node {
+                            align_self: AlignSelf::Center,
+                            width: Val::Px(art_width),
+                            height: Val::Px(art_width * 1.4),
+                            ..default()
+                        };
                         if let Some(h) = art_map.get(id) {
-                            tile.spawn((
-                                ImageNode::new(h.clone()),
-                                Node {
-                                    width: Val::Px(90.0),
-                                    height: Val::Px(126.0),
-                                    ..default()
-                                },
-                            ));
+                            tile.spawn((ImageNode::new(h.clone()), slot));
+                        } else if app.art_handles.contains_key(id) {
+                            tile.spawn((slot, BackgroundColor(Color::srgba(0., 0., 0., 0.24))));
                         }
                         tile.spawn((
                             Text::new(format!(

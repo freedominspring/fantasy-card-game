@@ -275,7 +275,7 @@ impl GameAppState {
             #[cfg(not(target_os = "android"))]
             art_known_files,
             art_handles: HashMap::new(),
-            status_banner: "Welcome to Fantasy Card Game — By Melodium House".into(),
+            status_banner: "Welcome to Fantasy Card Game | By Melodium House".into(),
             dirty: true,
             picker: None,
             picker_focus: 0,
@@ -345,7 +345,7 @@ impl GameAppState {
                 if is_boss {
                     format!("Campaign Chapter {} BOSS Battle!", chapter)
                 } else {
-                    format!("Campaign Chapter {} — Battle {}", chapter, battle + 1)
+                    format!("Campaign Chapter {} | Battle {}", chapter, battle + 1)
                 }
             }
             _ => format!("Quick Match vs. {:?} AI ({:?})", diff, opp_f),
@@ -1136,7 +1136,7 @@ fn numpad_press(app: &mut GameAppState, key: NumpadKey) {
         match app_ref.lan.join_ip(&ip, MATCH_TCP_PORT, &app_ref.profile) {
             Ok(()) => {
                 app.lan_ui.status_banner = format!(
-                    "Connecting to {}:{} — verifying version...",
+                    "Connecting to {}:{} | verifying version...",
                     ip, MATCH_TCP_PORT
                 );
             }
@@ -1609,7 +1609,7 @@ fn handle_ui_button_clicks(
                     Ok(port) => {
                         app.lan_ui.is_hosting = true;
                         app.lan_ui.status_banner = format!(
-                            "Hosting on {}:{} (v{}) — advertising on local Wi-Fi...",
+                            "Hosting on {}:{} (v{}) | advertising on local Wi-Fi...",
                             app.lan.local_ip, port, app.lan.local_version.game_semver
                         );
                     }
@@ -1624,7 +1624,7 @@ fn handle_ui_button_clicks(
                     match app_ref.lan.join_peer(peer, &app_ref.profile) {
                         Ok(()) => {
                             app.lan_ui.status_banner = format!(
-                                "Connecting to {} ({}) — verifying version...",
+                                "Connecting to {} ({}) | verifying version...",
                                 peer.peer.beacon.host_display_name, peer.host_ip
                             );
                         }
@@ -1641,7 +1641,7 @@ fn handle_ui_button_clicks(
                 match app_ref.lan.join_ip(&ip, MATCH_TCP_PORT, &app_ref.profile) {
                     Ok(()) => {
                         app.lan_ui.status_banner = format!(
-                            "Connecting to {}:{} — verifying version...",
+                            "Connecting to {}:{} | verifying version...",
                             ip, MATCH_TCP_PORT
                         );
                     }
@@ -2042,9 +2042,17 @@ fn rebuild_ui_when_dirty(
 
     if let Some(card_id) = app.hovered_card.clone() {
         if app.screen == AppScreen::Match || app.nav.inspecting {
-            commands.spawn(zoom_preview_bundle()).with_children(|z| {
-                build_zoom_preview(z, &mut app, &asset_server, &images, &card_id)
-            });
+            // Show the full resolution face when explicitly inspecting a card.
+            // Keep a compact hover preview during a match.
+            let max_width = if app.nav.inspecting { 375.0 } else { 230.0 };
+            let art_width = (app.viewport.0 - 52.)
+                .min((app.viewport.1 - 250.) / 1.4)
+                .clamp(90., max_width);
+            commands
+                .spawn(zoom_preview_bundle(art_width))
+                .with_children(|z| {
+                    build_zoom_preview(z, &mut app, &asset_server, &images, &card_id, art_width)
+                });
         }
     }
     if app.screen == AppScreen::Match && app.picker.is_some() {
@@ -2270,7 +2278,7 @@ fn build_campaign_ui(root: &mut ChildBuilder, app: &GameAppState) {
 
         col.spawn((
             Text::new(format!(
-                "{} — {} (Defeat all battles to unlock next chapter; Boss awards +200 XP & Bonus Booster)",
+                "{} | {} (Defeat all battles to unlock next chapter; Boss awards +200 XP & Bonus Booster)",
                 def.title,
                 if unlocked { "UNLOCKED" } else { "Complete previous chapter to unlock" }
             )),
@@ -2364,7 +2372,7 @@ fn build_booster_ui(
     .with_children(|col| {
         col.spawn((
             Text::new(format!(
-                "BOOSTER PACKS (14 Cards / Pack — 1 Pack per 30 Min Active Play)  |  Pending: {}  |  Timer: {:02}:{:02}/30:00",
+                "BOOSTER PACKS (14 Cards / Pack | 1 Pack per 30 Min Active Play)  |  Pending: {}  |  Timer: {:02}:{:02}/30:00",
                 pending,
                 secs / 60,
                 secs % 60
@@ -2548,7 +2556,7 @@ fn build_lan_lobby_ui(root: &mut ChildBuilder, app: &GameAppState) {
                 let compat = tracked.peer.compatible;
                 let label = if compat {
                     format!(
-                        "JOIN {} ({}:{}) — {} [COMPATIBLE]",
+                        "JOIN {} ({}:{}) | {} [COMPATIBLE]",
                         tracked.peer.beacon.host_display_name,
                         tracked.host_ip,
                         tracked.peer.beacon.tcp_port,
@@ -2556,7 +2564,7 @@ fn build_lan_lobby_ui(root: &mut ChildBuilder, app: &GameAppState) {
                     )
                 } else {
                     format!(
-                        "{} ({}) — {} [INCOMPATIBLE: {}]",
+                        "{} ({}) | {} [INCOMPATIBLE: {}]",
                         tracked.peer.beacon.host_display_name,
                         tracked.host_ip,
                         tracked.peer.version_label,
@@ -2735,7 +2743,7 @@ fn build_credits_ui(root: &mut ChildBuilder, app: &GameAppState) {
     })
     .with_children(|col| {
         col.spawn((
-            Text::new("CREDITS — FANTASY CARD GAME"),
+            Text::new("CREDITS | FANTASY CARD GAME"),
             TextFont {
                 font_size: 32.0,
                 ..default()
@@ -2787,7 +2795,7 @@ fn build_credits_ui(root: &mut ChildBuilder, app: &GameAppState) {
             ));
             for dep in &sec.entries {
                 col.spawn((
-                    Text::new(format!("• {} — {}", dep.name, dep.role)),
+                    Text::new(format!("- {} | {}", dep.name, dep.role)),
                     TextFont {
                         font_size: 13.0,
                         ..default()
@@ -3365,14 +3373,14 @@ fn overlay_bundle(alpha: f32) -> impl Bundle {
     )
 }
 
-fn zoom_preview_bundle() -> impl Bundle {
+fn zoom_preview_bundle(art_width: f32) -> impl Bundle {
     (
         UiRoot,
         Node {
             position_type: PositionType::Absolute,
             right: Val::Px(16.0),
-            top: Val::Px(60.0),
-            width: Val::Px(250.0),
+            top: Val::Px(16.0),
+            width: Val::Px(art_width + 20.),
             padding: UiRect::all(Val::Px(8.0)),
             flex_direction: FlexDirection::Column,
             row_gap: Val::Px(4.0),
@@ -3391,17 +3399,27 @@ fn build_zoom_preview(
     asset_server: &AssetServer,
     images: &Assets<Image>,
     card_id: &str,
+    art_width: f32,
 ) {
     let art = try_load_card_art(app, asset_server, images, card_id);
     let Some(card) = app.db.get(card_id) else {
         return;
     };
+    if app.nav.inspecting {
+        spawn_btn(
+            z,
+            "Close (B / Esc)",
+            UiAction::CloseInspect,
+            Color::srgb(0.26, 0.28, 0.34),
+            false,
+        );
+    }
     if let Some(h) = art {
         z.spawn((
             ImageNode::new(h),
             Node {
-                width: Val::Px(230.0),
-                height: Val::Px(322.0),
+                width: Val::Px(art_width),
+                height: Val::Px(art_width * 1.4),
                 ..default()
             },
         ));
@@ -3409,7 +3427,7 @@ fn build_zoom_preview(
     let supply = app.profile.format_supply_badge(card);
     z.spawn((
         Text::new(format!(
-            "#{} {} — {:?} (Cost {})",
+            "#{} {} | {:?} (Cost {})",
             card.id,
             card.name,
             card.card_type,
@@ -3439,15 +3457,6 @@ fn build_zoom_preview(
         },
         TextColor(Color::WHITE),
     ));
-    if app.nav.inspecting {
-        spawn_btn(
-            z,
-            "Close (B / Esc)",
-            UiAction::CloseInspect,
-            Color::srgb(0.26, 0.28, 0.34),
-            false,
-        );
-    }
     z.spawn((
         Text::new(supply),
         TextFont {
