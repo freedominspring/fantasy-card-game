@@ -68,6 +68,7 @@ impl GameState {
             night_forced_until_eot: false,
             stack: Vec::new(),
             combat: CombatState::default(),
+            player_hits: Vec::new(),
             result: None,
             rng,
             log: Vec::new(),
@@ -1390,6 +1391,7 @@ impl GameState {
     /// Validate and apply an `Action` for `self.priority_player`, appending it to `self.log`.
     pub fn apply_action(&mut self, db: &CardDatabase, action: Action) -> Result<(), RuleViolation> {
         self.validate_action(db, &action)?;
+        self.player_hits.clear();
 
         let actor = self.priority_player;
         self.log.push(ActionLogEntry {
@@ -1881,6 +1883,15 @@ impl GameState {
                         );
                         total_dealt += dealt as i32;
                         if dealt > 0 {
+                            if let Some(p) = self.permanent(aid) {
+                                self.player_hits.push(PlayerHit {
+                                    source: aid,
+                                    card_id: p.card_id.clone(),
+                                    name: p.name.clone(),
+                                    defender: defender_player,
+                                    amount: dealt,
+                                });
+                            }
                             self.fire_combat_damage_to_player_triggers(db, aid);
                         }
                     }

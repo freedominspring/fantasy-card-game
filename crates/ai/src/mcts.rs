@@ -72,9 +72,36 @@ impl MctsConfig {
     }
 }
 
+/// A free equip can otherwise keep the AI swapping a single item forever.
+/// Reconsider each item after the next non-equip action changes the board.
+/// This policy never restricts legal moves for a human player.
+fn candidate_actions(db: &CardDatabase, state: &GameState) -> Vec<Action> {
+    let mut actions = state.legal_actions(db);
+    for entry in state.log.iter().rev() {
+        let Action::EquipGear { gear_id, .. } = entry.action else {
+            break;
+        };
+        if entry.actor != state.priority_player || entry.phase != state.phase {
+            break;
+        }
+        let Some(gear) = state.permanent(gear_id).and_then(|p| db.get(&p.card_id)) else {
+            continue;
+        };
+        if state.effective_equip_cost(db, entry.actor, gear.equip_cost.unwrap_or(0)) == 0 {
+            actions.retain(
+                |act| !matches!(act, Action::EquipGear {gear_id: id, ..} if *id == gear_id),
+            );
+        }
+    }
+    actions
+}
+
 /// Fast 1-ply heuristic policy (used by `Difficulty::Easy` and as the smart rollout policy).
 pub fn choose_heuristic_action(db: &CardDatabase, state: &GameState) -> Action {
-    let legal = state.legal_actions(db);
+    best_heuristic(db, state, candidate_actions(db, state))
+}
+
+fn best_heuristic(db: &CardDatabase, state: &GameState, legal: Vec<Action>) -> Action {
     if legal.len() <= 1 {
         return legal.into_iter().next().unwrap_or(Action::PassPriority);
     }
@@ -106,7 +133,7 @@ pub fn choose_heuristic_action(db: &CardDatabase, state: &GameState) -> Action {
 
 /// Fast epsilon-greedy rollout policy: 75% picks a top-scoring move, 25% explores.
 fn choose_rollout_action(db: &CardDatabase, state: &GameState, rng: &mut GameRng) -> Action {
-    let legal = state.legal_actions(db);
+    let legal = candidate_actions(db, state);
     if legal.len() <= 1 {
         return legal.into_iter().next().unwrap_or(Action::PassPriority);
     }
@@ -170,6 +197,7 @@ pub fn choose_action(
     config: MctsConfig,
     rng: &mut GameRng,
 ) -> Action {
+    let legal = candidate_actions(db, state);
     // Rollouts evaluate only the board. Drop logs once at the root so every
     // simulated move avoids cloning a whole match and its private draw events.
     let mut root = state.clone();
@@ -177,12 +205,11 @@ pub fn choose_action(
     root.events.clear();
     root.event_history.clear();
     let state = &root;
-    let legal = state.legal_actions(db);
     if legal.len() <= 1 {
         return legal.into_iter().next().unwrap_or(Action::PassPriority);
     }
     if config.difficulty == Difficulty::Easy || config.max_iterations == 0 {
-        return choose_heuristic_action(db, state);
+        return best_heuristic(db, state, legal);
     }
 
     let actor = state.priority_player;

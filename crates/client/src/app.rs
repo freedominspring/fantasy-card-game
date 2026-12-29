@@ -23,7 +23,6 @@ use crate::screens::{
 use bevy::audio::{AudioPlayer, AudioSource, PlaybackSettings, Volume};
 use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
-use bevy::window::WindowResized;
 use fcg_ai::{choose_action, Difficulty, MctsConfig};
 use fcg_core::card::{CardDatabase, CardType, Faction};
 use fcg_core::deck::build_starter_deck;
@@ -45,6 +44,7 @@ mod decks;
 mod lan;
 mod navigation;
 mod rewards;
+mod safe_area;
 mod theater;
 
 #[cfg(test)]
@@ -89,7 +89,7 @@ pub fn run_app(form_factor: DeviceFormFactor, win_size: Option<(f32, f32)>) {
         .add_systems(
             Update,
             (
-                handle_window_resize,
+                safe_area::update,
                 refresh_loaded_art,
                 handle_keyboard_and_gamepad_input,
                 handle_text_input_for_lan_ip,
@@ -208,6 +208,7 @@ struct GameAppState {
     art_known_files: HashMap<String, String>,
     art_handles: HashMap<String, Handle<Image>>,
     status_banner: String,
+    combat_report: String,
     save_error: Option<String>,
     reward_summary: String,
     dirty: bool,
@@ -221,6 +222,7 @@ struct GameAppState {
     tutorial_step: usize,
     show_deep_hint: bool,
     viewport: (f32, f32),
+    insets: safe_area::Insets,
     nav: navigation::FocusNav,
     trade_page: usize,
 }
@@ -282,6 +284,7 @@ impl GameAppState {
             #[cfg(not(target_os = "android"))]
             art_known_files,
             art_handles: HashMap::new(),
+            combat_report: String::new(),
             status_banner: "Welcome to Fantasy Card Game | By Melodium House".into(),
             dirty: true,
             picker: None,
@@ -293,6 +296,7 @@ impl GameAppState {
             tutorial_step: 0,
             show_deep_hint: false,
             viewport: (w as f32, h as f32),
+            insets: default(),
             nav: navigation::FocusNav::default(),
             trade_page: 0,
         }
@@ -331,6 +335,7 @@ impl GameAppState {
         self.active_play_accum = 0.;
         self.profile.play_timer.current_match_secs = 0;
         self.cinema.clear();
+        self.combat_report.clear();
         self.match_started_at = Some(Instant::now());
         self.picker = None;
         self.profile.play_timer.record_action();
@@ -373,6 +378,7 @@ impl GameAppState {
         self.active_play_accum = 0.;
         self.profile.play_timer.current_match_secs = 0;
         self.cinema.clear();
+        self.combat_report.clear();
         self.match_started_at = Some(Instant::now());
         self.picker = None;
         self.profile.play_timer.record_action();
@@ -435,6 +441,8 @@ impl GameAppState {
     fn drain_engine_events(&mut self) {
         if let Some(state) = &mut self.match_state {
             let evs = state.drain_events();
+            let hits = state.player_hits.clone();
+            let mut combat_loss = false;
             for ev in evs {
                 if matches!(ev, GameEvent::MatchEnded { .. }) {
                     continue;
@@ -442,8 +450,27 @@ impl GameAppState {
                 let faction = infer_faction(&self.db, &ev);
                 self.pending_sfx
                     .push(event_to_sfx(&ev, faction).to_string());
+                // Player damage and its adjacent life change have a single,
+                // source-aware animation. Retain both original sound events.
+                if !hits.is_empty()
+                    && matches!(
+                        ev,
+                        GameEvent::DamageDealt {
+                            target_player: Some(_),
+                            is_combat: true,
+                            ..
+                        }
+                    )
+                {
+                    combat_loss = true;
+                    continue;
+                }
+                if std::mem::take(&mut combat_loss) && matches!(ev, GameEvent::LifeChanged { .. }) {
+                    continue;
+                }
                 cinematics::enqueue(self, &ev);
             }
+            cinematics::player_hits(self, &hits);
         }
     }
 
@@ -547,16 +574,6 @@ fn setup_scene(mut commands: Commands) {
     commands.spawn(Camera2d);
 }
 
-fn handle_window_resize(mut events: EventReader<WindowResized>, mut app: ResMut<GameAppState>) {
-    for ev in events.read() {
-        let w = ev.width.max(320.0) as u32;
-        let h = ev.height.max(320.0) as u32;
-        app.layout = LayoutSpec::compute(w, h, app.form_factor);
-        app.viewport = (ev.width.max(320.0), ev.height.max(320.0));
-        app.dirty = true;
-    }
-}
-
 fn handle_text_input_for_lan_ip(
     mut key_evr: EventReader<KeyboardInput>,
     mut app: ResMut<GameAppState>,
@@ -629,6 +646,8 @@ fn handle_text_input_for_lan_ip(
     }
 }
 
+const ANDROID_KEYCODE_BACK: u32 = 4;
+
 // winit 0.30 maps Android D-pad directions to arrows. For unmapped buttons
 // it preserves the Android key code from android/keycodes.h, not the scan code.
 fn android_button(key: KeyCode) -> Option<FcgGamepadButton> {
@@ -638,7 +657,7 @@ fn android_button(key: KeyCode) -> Option<FcgGamepadButton> {
     };
     Some(match code {
         23 | 96 => FcgGamepadButton::South, // DPAD_CENTER or BUTTON_A
-        4 | 97 => FcgGamepadButton::East,   // BACK or BUTTON_B
+        ANDROID_KEYCODE_BACK | 97 => FcgGamepadButton::East, // BACK or BUTTON_B
         99 => FcgGamepadButton::West,
         100 => FcgGamepadButton::North,
         102 => FcgGamepadButton::LeftBumper,
@@ -778,7 +797,22 @@ fn handle_keyboard_and_gamepad_input(
     }
 
     // Android TV remotes and controllers arrive via winit. gilrs has no Android backend.
-    for button in keys.get_just_pressed().copied().filter_map(android_button) {
+    for key in keys.get_just_pressed().copied() {
+        // An edge gesture can send system Back while the player taps Pass.
+        // Close the active overlay or focus Menu, leaving the match connected.
+        if app.form_factor == DeviceFormFactor::Handheld
+            && app.screen == AppScreen::Match
+            && key
+                == KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Android(
+                    ANDROID_KEYCODE_BACK,
+                ))
+        {
+            actions.push(SemanticUiAction::OpenMenu);
+            continue;
+        }
+        let Some(button) = android_button(key) else {
+            continue;
+        };
         if let Some(action) = app
             .input_router
             .handle_gamepad(RawGamepadEvent::ButtonPressed(button))
@@ -1330,7 +1364,7 @@ fn handle_ui_button_clicks(
             }
             UiAction::BackToMenu if decks::back(&mut app) => {}
             UiAction::BackToMenu => {
-                if app.lan.connection.is_some() || app.lan.is_host {
+                if app.lan.is_connecting_or_connected() || app.lan.is_host {
                     app.leave_lan("Disconnected from LAN session.".into());
                 }
                 app.screen = AppScreen::MainMenu;
@@ -1378,7 +1412,8 @@ fn handle_ui_button_clicks(
                     LayoutProfile::LandscapePhone => (1280, 720, DeviceFormFactor::AndroidTv),
                     LayoutProfile::AndroidTv => (430, 900, DeviceFormFactor::Handheld),
                 };
-                app.form_factor = next.2;
+                // Preview visual settings only. Never switch a phone's Back
+                // semantics or disable its gesture margins in the next match.
                 app.layout = LayoutSpec::compute(next.0, next.1, next.2);
                 app.dirty = true;
             }
@@ -1618,7 +1653,22 @@ fn handle_ui_button_clicks(
                 );
             }
             UiAction::PassPriority => {
-                apply_local_player_action(&mut app, Action::PassPriority);
+                let must_discard = if app.match_mode == MatchMode::LanGuest {
+                    app.lan.guest_view.as_ref().is_some_and(|v| {
+                        v.priority_player == v.viewer
+                            && v.phase == fcg_core::state::Phase::CloseDiscard
+                    })
+                } else {
+                    app.match_state.as_ref().is_some_and(|s| {
+                        s.priority_player == app.local_actor()
+                            && s.phase == fcg_core::state::Phase::CloseDiscard
+                    })
+                };
+                if must_discard {
+                    open_all_legal_moves(&mut app);
+                } else {
+                    apply_local_player_action(&mut app, Action::PassPriority);
+                }
             }
             UiAction::Concede => apply_local_player_action(&mut app, Action::Concede),
             UiAction::VictoryButton(btn) => match btn {
@@ -1809,6 +1859,8 @@ fn try_load_card_art(
     images: &Assets<Image>,
     id: &str,
 ) -> Option<Handle<Image>> {
+    // Only known card definitions may become asset paths, including LAN snapshots.
+    app.db.get(id)?;
     if !app.art_handles.contains_key(id) {
         #[cfg(target_os = "android")]
         let path = format!("cards/{id}.webp");
@@ -1880,59 +1932,65 @@ fn rebuild_ui_when_dirty(
         commands.entity(e).despawn_recursive();
     }
 
-    let pad = (app.layout.viewport_w as f32 * app.layout.safe_margin_ratio).max(12.0);
+    let bounds = app.ui_bounds();
     let screen = app.screen;
-
-    commands
-        .spawn((
-            UiRoot,
-            Node {
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                padding: UiRect::all(Val::Px(pad)),
-                flex_direction: FlexDirection::Column,
-                justify_content: JustifyContent::SpaceBetween,
-                row_gap: Val::Px(8.0),
-                overflow: Overflow {
+    let mut root = commands.spawn((
+        UiRoot,
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(bounds.min.x),
+            top: Val::Px(bounds.min.y),
+            width: Val::Px(bounds.width()),
+            height: Val::Px(bounds.height()),
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::SpaceBetween,
+            row_gap: Val::Px(8.),
+            overflow: if screen == AppScreen::Match {
+                Overflow::clip()
+            } else {
+                Overflow {
                     x: OverflowAxis::Hidden,
                     y: OverflowAxis::Scroll,
-                },
-                ..default()
+                }
             },
-            navigation::ScrollArea(0),
-            navigation::saved_scroll(&app, 0),
-        ))
-        .with_children(|root| match screen {
-            AppScreen::MainMenu => theater::menu(root, &app, &art),
-            AppScreen::Quests => rewards::build_quests_ui(root, &app),
-            AppScreen::Campaign => build_campaign_ui(root, &app),
-            AppScreen::CollectionDeckBuilder => {
-                decks::build_collection_ui(root, &mut app, &asset_server, &images)
-            }
-            AppScreen::BoosterOpening => {
-                celebration::build_booster_ui(root, &mut app, &asset_server, &images, &art)
-            }
-            AppScreen::LanLobby => build_lan_lobby_ui(root, &app),
-            AppScreen::LanTrade => build_lan_trade_ui(root, &app),
-            AppScreen::Credits => build_credits_ui(root, &app),
-            AppScreen::VictorySummary => celebration::build_victory_ui(root, &app, &art),
-            AppScreen::Match => board::build_match_ui(root, &mut app, &asset_server, &images, &art),
-        });
+            ..default()
+        },
+    ));
+    // During a match only the battlefield scrolls. Commands stay in reach.
+    if screen != AppScreen::Match {
+        root.insert((navigation::ScrollArea(0), navigation::saved_scroll(&app, 0)));
+    }
+    root.with_children(|root| match screen {
+        AppScreen::MainMenu => theater::menu(root, &app, &art),
+        AppScreen::Quests => rewards::build_quests_ui(root, &app),
+        AppScreen::Campaign => build_campaign_ui(root, &app),
+        AppScreen::CollectionDeckBuilder => {
+            decks::build_collection_ui(root, &mut app, &asset_server, &images)
+        }
+        AppScreen::BoosterOpening => {
+            celebration::build_booster_ui(root, &mut app, &asset_server, &images, &art)
+        }
+        AppScreen::LanLobby => build_lan_lobby_ui(root, &app),
+        AppScreen::LanTrade => build_lan_trade_ui(root, &app),
+        AppScreen::Credits => build_credits_ui(root, &app),
+        AppScreen::VictorySummary => celebration::build_victory_ui(root, &app, &art),
+        AppScreen::Match => board::build_match_ui(root, &mut app, &asset_server, &images, &art),
+    });
 
     if let Some(card_id) = app.hovered_card.clone() {
         if app.screen == AppScreen::Match || app.nav.inspecting {
             // Show the full resolution face when explicitly inspecting a card.
             // Keep a compact hover preview during a match.
             let max_width = if app.nav.inspecting { 375.0 } else { 230.0 };
-            let wide = app.viewport.1 < 540. && app.viewport.0 >= 510.;
+            let wide = bounds.height() < 540. && bounds.width() >= 510.;
             let art_width = if wide {
-                ((app.viewport.1 - 52.) / 1.4).min(app.viewport.0 - 278.)
+                ((bounds.height() - 28.) / 1.4).min(bounds.width() - 254.)
             } else {
-                (app.viewport.0 - 52.).min((app.viewport.1 - 250.) / 1.4)
+                (bounds.width() - 28.).min((bounds.height() - 226.) / 1.4)
             }
             .clamp(90., max_width);
             commands
-                .spawn(zoom_preview_bundle(art_width, wide))
+                .spawn(zoom_preview_bundle(art_width, wide, bounds))
                 .with_children(|z| {
                     build_zoom_preview(z, &mut app, &asset_server, &images, &card_id, art_width)
                 });
@@ -1940,12 +1998,15 @@ fn rebuild_ui_when_dirty(
     }
     if app.screen == AppScreen::Match && app.picker.is_some() {
         commands
-            .spawn(overlay_bundle(0.72))
+            .spawn(overlay_bundle(0.72, bounds, app.viewport))
             .with_children(|o| build_target_picker(o, &app));
     }
     if app.tutorial_open {
         commands
-            .spawn((overlay_bundle(0.82), GlobalZIndex(100)))
+            .spawn((
+                overlay_bundle(0.82, bounds, app.viewport),
+                GlobalZIndex(100),
+            ))
             .with_children(|o| build_tutorial_overlay(o, &app));
     }
 }
@@ -2120,7 +2181,7 @@ fn build_lan_lobby_ui(root: &mut ChildBuilder, app: &GameAppState) {
             } else if !app.lan.is_host && app.lan.duel_invited {
                 spawn_btn(row, "Accept Duel", UiAction::LanStartDuel, Color::srgb(0.56, 0.24, 0.20), true);
             }
-            if app.lan.is_host || app.lan.connection.is_some() {
+            if app.lan.is_host || app.lan.is_connecting_or_connected() {
                 spawn_btn(row, "Disconnect", UiAction::LanDisconnect, Color::srgb(0.38, 0.20, 0.22), false);
             }
         });
@@ -2433,7 +2494,7 @@ fn build_credits_ui(root: &mut ChildBuilder, app: &GameAppState) {
     );
 }
 
-fn overlay_bundle(alpha: f32) -> impl Bundle {
+fn overlay_bundle(alpha: f32, bounds: Rect, viewport: (f32, f32)) -> impl Bundle {
     (
         UiRoot,
         Node {
@@ -2442,6 +2503,12 @@ fn overlay_bundle(alpha: f32) -> impl Bundle {
             top: Val::Px(0.0),
             width: Val::Percent(100.0),
             height: Val::Percent(100.0),
+            padding: UiRect {
+                left: Val::Px(bounds.min.x),
+                top: Val::Px(bounds.min.y),
+                right: Val::Px(viewport.0 - bounds.max.x),
+                bottom: Val::Px(viewport.1 - bounds.max.y),
+            },
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
             ..default()
@@ -2451,13 +2518,13 @@ fn overlay_bundle(alpha: f32) -> impl Bundle {
     )
 }
 
-fn zoom_preview_bundle(art_width: f32, wide: bool) -> impl Bundle {
+fn zoom_preview_bundle(art_width: f32, wide: bool, bounds: Rect) -> impl Bundle {
     (
         UiRoot,
         Node {
             position_type: PositionType::Absolute,
-            right: Val::Px(16.0),
-            top: Val::Px(16.0),
+            left: Val::Px(bounds.max.x - art_width - if wide { 250. } else { 24. }),
+            top: Val::Px(bounds.min.y + 4.),
             width: Val::Px(art_width + if wide { 246. } else { 20. }),
             padding: UiRect::all(Val::Px(8.0)),
             flex_direction: if wide {
@@ -2586,6 +2653,16 @@ fn build_target_picker(o: &mut ChildBuilder, app: &GameAppState) {
             },
             TextColor(Color::srgb(0.98, 0.88, 0.55)),
         ));
+        if !app.combat_report.is_empty() {
+            panel.spawn((
+                Text::new(format!("Last combat  •  {}", app.combat_report)),
+                TextFont {
+                    font_size: 15.,
+                    ..default()
+                },
+                TextColor(Color::srgb(1., 0.84, 0.61)),
+            ));
+        }
         panel.spawn((
             Text::new(
                 "Tap a target, click it, or use D-pad / arrows and A / Enter. B / Esc cancels.",

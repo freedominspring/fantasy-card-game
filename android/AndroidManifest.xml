@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.melodiumhouse.fantasycardgame"
-    android:versionCode="9"
+    android:versionCode="10"
     android:versionName="0.8.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
@@ -32,7 +32,7 @@
         <activity
             android:name="android.app.NativeActivity"
             android:label="Fantasy Card Game"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|density|layoutDirection"
             android:exported="true">
             <meta-data
                 android:name="android.app.lib_name"

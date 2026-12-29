@@ -525,6 +525,7 @@ pub(super) fn pointer_scroll(
 pub(super) struct FocusRender<'w, 's> {
     commands: Commands<'w, 's>,
     highlights: Query<'w, 's, Entity, With<FocusHighlight>>,
+    fixed: Query<'w, 's, (), With<board::Command>>,
     areas: Query<
         'w,
         's,
@@ -586,7 +587,9 @@ pub(super) fn render_focus(tree: UiTree, mut render: FocusRender, mut app: ResMu
                 }
             }
             if area.0 == layer && app.nav.follow && app.nav.visible {
-                if let Some(rect) = idx.and_then(|i| controls[i].rect) {
+                if focused.is_some_and(|e| render.fixed.contains(e)) {
+                    app.nav.follow = false;
+                } else if let Some(rect) = idx.and_then(|i| controls[i].rect) {
                     let center = global.translation().truncate();
                     let top = center.y - computed.size().y / 2.0;
                     let bottom = center.y + computed.size().y / 2.0;

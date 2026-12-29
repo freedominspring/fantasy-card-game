@@ -421,9 +421,9 @@ pub(super) fn build_booster_ui(
             art_map.insert(inst.card_id.clone(), h);
         }
     }
-    let pad = (app.layout.viewport_w as f32 * app.layout.safe_margin_ratio).max(12.);
-    let width = (app.viewport.0 - 2. * pad - 4.).max(180.);
-    let height = app.viewport.1 - 2. * pad;
+    let bounds = app.ui_bounds();
+    let width = (bounds.width() - 4.).max(180.);
+    let height = bounds.height();
     let (columns, tile, face) = grid_size(width, height);
     let tile_h = face * 1.4 + 78.;
     root.spawn(column(6.)).with_children(|col| {
@@ -738,9 +738,9 @@ pub(super) fn build_victory_ui(root: &mut ChildBuilder, app: &GameAppState, art:
         MatchOutcome::Defeat => ("DEFEAT", Color::srgb(1., 0.49, 0.36), 151.),
         MatchOutcome::Draw => ("DRAW", Color::srgb(0.67, 0.82, 1.), 94.),
     };
-    let pad = (app.layout.viewport_w as f32 * app.layout.safe_margin_ratio).max(12.);
-    let width = (app.viewport.0 - 2. * pad - 4.).clamp(180., 756.);
-    let short = app.viewport.1 < 550.;
+    let bounds = app.ui_bounds();
+    let width = (bounds.width() - 4.).clamp(180., 756.);
+    let short = bounds.height() < 526.;
     let narrow = width < 510.;
     let title_size = if short {
         38.
@@ -778,6 +778,14 @@ pub(super) fn build_victory_ui(root: &mut ChildBuilder, app: &GameAppState, art:
                 crest.spawn((text(title, &art.serif, title_size, tint), Motion::Title));
                 sparks(crest, tint, width * 0.43, fall, 0.12);
             });
+            if !app.combat_report.is_empty() {
+                col.spawn(text(
+                    format!("Last combat  •  {}", app.combat_report),
+                    &art.body,
+                    16.,
+                    GOLD,
+                ));
+            }
             if short {
                 results_controls(col, vs);
             }

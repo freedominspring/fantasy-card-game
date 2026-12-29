@@ -14,7 +14,17 @@ use fcg_net::{NetMessage, PlayerView, SessionMode, VersionIdentity, MATCH_TCP_PO
 use fcg_progression::collection::{CardInstance, TransferRecord};
 use fcg_progression::trade::MAX_CARDS_PER_SIDE;
 use std::net::{IpAddr, SocketAddr};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct PendingJoin {
+    task: JoinHandle<Result<LanConnection, String>>,
+    // Dropping the lobby invalidates the worker before it sends our profile.
+    _lifetime: Arc<()>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LanEvent {
@@ -36,6 +46,8 @@ pub struct LanRuntime {
     pub discovery: Option<LanDiscovery>,
     pub host_listener: Option<LanHostListener>,
     pub connection: Option<LanConnection>,
+    pending_join: Option<PendingJoin>,
+    handshake_since: Option<Instant>,
     pub is_host: bool,
     pub handshake_ok: bool,
     pub duel_invited: bool,
@@ -55,6 +67,8 @@ impl LanRuntime {
             discovery,
             host_listener: None,
             connection: None,
+            pending_join: None,
+            handshake_since: None,
             is_host: false,
             handshake_ok: false,
             duel_invited: false,
@@ -80,19 +94,37 @@ impl LanRuntime {
         port: u16,
         profile: &PlayerProfile,
     ) -> Result<(), String> {
-        self.disconnect();
+        if self.pending_join.is_some() {
+            return Err("A connection is already in progress. Disconnect to cancel.".into());
+        }
         let ip: IpAddr = ip_str
             .trim()
             .parse()
             .map_err(|_| format!("Invalid IP address: {}", ip_str))?;
         let addr = SocketAddr::new(ip, port);
-        let mut conn = LanConnection::connect(addr, Duration::from_secs(3))
-            .map_err(|e| format!("Could not connect to {}: {}", addr, e))?;
-        conn.send(&self.hello(profile))
-            .map_err(|e| format!("Handshake send failed: {}", e))?;
-        self.connection = Some(conn);
-        self.is_host = false;
-        self.handshake_ok = false;
+        self.disconnect();
+        let hello = self.hello(profile);
+        let lifetime = Arc::new(());
+        let active = Arc::downgrade(&lifetime);
+        // connect_timeout may take seconds on a sleeping or unreachable phone.
+        // Keep it off the render thread so Back and Disconnect still work.
+        let task = std::thread::Builder::new()
+            .name("lan-join".into())
+            .spawn(move || {
+                let mut conn = LanConnection::connect(addr, Duration::from_secs(3))
+                    .map_err(|e| format!("Could not connect to {addr}: {e}"))?;
+                if active.upgrade().is_none() {
+                    return Err("Connection cancelled.".into());
+                }
+                conn.send(&hello)
+                    .map_err(|e| format!("Handshake send failed: {e}"))?;
+                Ok(conn)
+            })
+            .map_err(|e| format!("Could not start LAN connection: {e}"))?;
+        self.pending_join = Some(PendingJoin {
+            task,
+            _lifetime: lifetime,
+        });
         Ok(())
     }
 
@@ -120,7 +152,13 @@ impl LanRuntime {
         )
     }
 
+    pub fn is_connecting_or_connected(&self) -> bool {
+        self.pending_join.is_some() || self.connection.is_some()
+    }
+
     pub fn disconnect(&mut self) {
+        self.pending_join = None;
+        self.handshake_since = None;
         self.host_listener = None;
         self.connection = None;
         self.is_host = false;
@@ -180,6 +218,24 @@ impl LanRuntime {
             }
         }
 
+        if let Some(pending) = self.pending_join.take() {
+            if !pending.task.is_finished() {
+                self.pending_join = Some(pending);
+                return events;
+            }
+            match pending
+                .task
+                .join()
+                .unwrap_or_else(|_| Err("LAN connection failed.".into()))
+            {
+                Ok(conn) => self.connection = Some(conn),
+                Err(reason) => {
+                    self.disconnect();
+                    return vec![LanEvent::Disconnected { reason }];
+                }
+            }
+        }
+
         let Some(conn) = &mut self.connection else {
             return events;
         };
@@ -192,6 +248,19 @@ impl LanRuntime {
                 }];
             }
         };
+
+        // A TCP connection alone does not guarantee a running game on the other end.
+        // Only time out the initial hello, never a player thinking during a duel.
+        if !self.handshake_ok && msgs.is_empty() {
+            let started = self.handshake_since.get_or_insert_with(Instant::now);
+            if started.elapsed() >= HANDSHAKE_TIMEOUT {
+                self.disconnect();
+                return vec![LanEvent::Disconnected {
+                    reason: "Timed out waiting for the other game's version. Please reconnect."
+                        .into(),
+                }];
+            }
+        }
 
         for msg in msgs {
             if !self.handshake_ok {
@@ -236,6 +305,7 @@ impl LanRuntime {
                         break;
                     }
                 }
+                self.handshake_since = None;
                 self.handshake_ok = true;
                 self.peer_name = Some(display_name.clone());
                 self.peer_device_id = Some(device_id.clone());
@@ -442,6 +512,45 @@ pub fn apply_local_trade_commit(
 mod tests {
     use super::*;
     use crate::profile::BASE_SET_ID;
+
+    #[test]
+    fn unfinished_join_can_be_cancelled_without_polling_the_socket() {
+        let cards = include_str!("../../../data/cards.json");
+        let db = CardDatabase::from_json(cards).unwrap();
+        let player = PlayerProfile::new_fresh_install(&db, 1);
+        let mut lan = LanRuntime::new(cards, &player.device_id);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        lan.join_ip("127.0.0.1", port, &player).unwrap();
+        assert!(lan.is_connecting_or_connected());
+        assert!(lan.pending_join.is_some());
+        assert!(lan.join_ip("127.0.0.1", port, &player).is_err());
+        lan.disconnect();
+        lan.poll(&player, SessionMode::Duel);
+        assert!(!lan.is_connecting_or_connected());
+        assert!(!lan.handshake_ok);
+    }
+
+    #[test]
+    fn silent_peer_cannot_hold_the_handshake_open_indefinitely() {
+        let cards = include_str!("../../../data/cards.json");
+        let db = CardDatabase::from_json(cards).unwrap();
+        let player = PlayerProfile::new_fresh_install(&db, 1);
+        let mut host = LanRuntime::new(cards, &player.device_id);
+        let listener = LanHostListener::bind(0, host.local_version.clone()).unwrap();
+        let _silent = std::net::TcpStream::connect(("127.0.0.1", listener.local_port)).unwrap();
+        host.host_listener = Some(listener);
+        host.is_host = true;
+        host.poll(&player, SessionMode::Duel);
+        assert!(host.handshake_since.is_some());
+        host.handshake_since = Some(Instant::now() - HANDSHAKE_TIMEOUT);
+        let events = host.poll(&player, SessionMode::Duel);
+        assert!(
+            matches!(events.as_slice(), [LanEvent::Disconnected { reason }] if reason.contains("Timed out"))
+        );
+        assert!(!host.is_connecting_or_connected());
+        assert!(host.handshake_since.is_none());
+    }
 
     #[test]
     fn invalid_trade_cannot_partially_remove_owned_cards() {

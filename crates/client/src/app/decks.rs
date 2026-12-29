@@ -567,7 +567,7 @@ pub(super) fn build_collection_ui(
         .collect();
     matching_ids.sort();
 
-    let per_page = if app.viewport.0 < 700.0 {
+    let per_page = if app.ui_bounds().width() < 676.0 {
         6usize
     } else {
         12usize
@@ -757,8 +757,7 @@ pub(super) fn build_collection_ui(
             });
         }
         // Use even rows of cards with the same gutters as the surrounding controls.
-        let pad = (app.viewport.0 * app.layout.safe_margin_ratio).max(12.);
-        let available = app.viewport.0 - 2. * pad;
+        let available = app.ui_bounds().width();
         let columns = if available >= 1020. {
             6.
         } else if available >= 660. {

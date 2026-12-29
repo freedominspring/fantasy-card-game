@@ -365,7 +365,7 @@ fn picture(b: &mut ChildBuilder, h: &Handle<Image>, w: f32, tall: f32, tint: Col
 }
 
 #[derive(Component)]
-struct Command {
+pub(super) struct Command {
     on: bool,
     tint: Color,
 }
@@ -389,18 +389,79 @@ fn animate_controls(
     }
 }
 
+// Commands are a fixed sibling of the scrollable board. Both the scroll
+// viewport and the actual buttons use the same row measurements.
+#[derive(Debug)]
+struct CommandBar {
+    width: f32,
+    button_height: f32,
+    compact: bool,
+    handheld: bool,
+}
+
+impl CommandBar {
+    const GAP: f32 = 5.;
+
+    fn new(size: Vec2, handheld: bool) -> Self {
+        let compact = size.x < 540.;
+        let button_height = if handheld {
+            48.
+        } else if compact {
+            36.
+        } else if size.y < 485. {
+            34.
+        } else {
+            41.
+        };
+        Self {
+            width: size.x,
+            button_height,
+            compact,
+            handheld,
+        }
+    }
+
+    fn height(&self) -> f32 {
+        if self.compact {
+            self.button_height * 2. + Self::GAP
+        } else {
+            self.button_height
+        }
+    }
+
+    fn rect(&self, position: usize) -> Rect {
+        let (row, col, count) = if !self.compact {
+            (0, position, 7)
+        } else if position < 4 {
+            (0, position, 4)
+        } else {
+            (1, position - 4, 3)
+        };
+        let span = self.width.min(1020.);
+        let width = (span - Self::GAP * (count - 1) as f32) / count as f32;
+        let x = (self.width - span) * 0.5 + (Self::GAP + width) * col as f32;
+        let y = (self.button_height + Self::GAP) * row as f32;
+        Rect::new(x, y, x + width, y + self.button_height)
+    }
+}
+
 fn controls(
     root: &mut ChildBuilder,
     app: &GameAppState,
     view: &PlayerView,
     art: &Art,
-    w: f32,
-    y: f32,
+    bar: &CommandBar,
 ) {
-    let compact = w < 540.;
-    let short = app.viewport.1 < 510. && !compact;
+    let w = bar.width;
+    let compact = bar.compact;
     let my_turn = view.priority_player == view.viewer;
-    let pass = if w < 805. { "Pass" } else { "Pass priority" };
+    let pass = if my_turn && view.phase == Phase::CloseDiscard {
+        "Discard"
+    } else if w < 805. {
+        "Pass"
+    } else {
+        "Pass priority"
+    };
     let labels = [
         ("Menu", UiAction::BackToMenu, false),
         ("Concede", UiAction::Concede, false),
@@ -426,37 +487,28 @@ fn controls(
         ),
         (pass, UiAction::PassPriority, my_turn),
     ];
-    let span = w.min(1020.);
-    let gap = 5.;
-    for (i, (name, action, on)) in labels.into_iter().enumerate() {
-        let (row, col, count) = if !compact {
-            (0, i, 7)
-        } else if i < 4 {
-            (0, i, 4)
-        } else {
-            (1, i - 4, 3)
-        };
-        let width = (span - gap * (count - 1) as f32) / count as f32;
+    // Keep Pass in the centre on phones. Put Concede away from it,
+    // and use the same visual order for directional focus navigation.
+    let order = match (bar.handheld, compact) {
+        (true, true) => [0, 2, 3, 1, 4, 6, 5],
+        (true, false) => [0, 1, 4, 6, 5, 3, 2],
+        _ => [0, 1, 2, 3, 4, 5, 6],
+    };
+    for (position, i) in order.into_iter().enumerate() {
+        let (name, action, on) = labels[i].clone();
+        let bounds = bar.rect(position);
         let tint = match (i, on) {
             (6, true) => Color::srgb(0.08, 0.39, 0.37),
             (4 | 5, true) => Color::srgb(0.50, 0.18, 0.11),
             (2, true) => Color::srgb(0.12, 0.25, 0.26),
             _ => INK,
         };
-        let h = if compact {
-            36.
-        } else if short {
-            34.
-        } else {
-            41.
-        };
-        let x = (w - span) * 0.5 + (gap + width) * col as f32;
         root.spawn((
             Button,
             action,
             Command { on, tint },
             outline(
-                slot(x, y + (h + gap) * row as f32, width, h),
+                slot(bounds.min.x, bounds.min.y, bounds.width(), bounds.height()),
                 tint,
                 if on { GOLD } else { TRIM },
                 7.,
@@ -641,7 +693,6 @@ struct Layout {
     hand_top: f32,
     hand_height: f32,
     hand_span: f32,
-    buttons: f32,
     field_capacity: usize,
     hand_capacity: usize,
 }
@@ -649,7 +700,7 @@ struct Layout {
 impl Layout {
     fn new(w: f32, h: f32, enemy: usize, friendly: usize, hand: usize) -> Self {
         let w = w.floor().max(250.);
-        let short = h < 485. && w >= 540.;
+        let short = h < 445. && w >= 540.;
         let compact = w < 540.;
         let field_top = if short { 48. } else { 76. };
         let rail = if compact {
@@ -666,22 +717,15 @@ impl Layout {
         } else {
             62.
         };
-        let footer = if compact {
-            84.
-        } else if short {
-            36.
-        } else {
-            48.
-        };
-        let spare = h - field_top - rail - bar - footer;
+        let spare = h - field_top - rail - bar;
         let hand_height = if short {
-            (spare * 0.41).max(82.)
+            (spare * 0.41).max(58.)
         } else {
-            (spare * 0.38).clamp(122., 265.)
+            (spare * 0.38).clamp(116., 265.)
         };
         let lane = ((spare - hand_height) * 0.5)
             .floor()
-            .max(if short { 59. } else { 88. });
+            .max(if short { 35. } else { 82. });
         let field_capacity = ((w - 12.) / 55.).floor().max(1.) as usize;
         let hand_span = if short { w - 251. } else { w - 16. };
         let hand_capacity = (((hand_span - 65.) / 36.).floor() as usize + 1).max(1);
@@ -689,10 +733,10 @@ impl Layout {
         let local_field = phase_y + rail;
         let local_bar = local_field + lane * friendly.max(1).div_ceil(field_capacity) as f32;
         let hand_top = local_bar + bar;
-        let buttons = hand_top + hand_height * hand.max(1).div_ceil(hand_capacity) as f32;
+        let height = hand_top + hand_height * hand.max(1).div_ceil(hand_capacity) as f32;
         Self {
             w,
-            h: buttons + footer,
+            h: height,
             short,
             compact,
             field_top,
@@ -703,7 +747,6 @@ impl Layout {
             hand_top,
             hand_height,
             hand_span,
-            buttons,
             field_capacity,
             hand_capacity,
         }
@@ -832,7 +875,7 @@ impl Table<'_> {
             let count = cards.len();
             let cw = ((l.hand_height - 20.) / 1.4)
                 .min(l.hand_span - (count - 1) as f32 * 34.)
-                .max(44.);
+                .max(if l.short { 27. } else { 44. });
             let ch = cw * 1.4;
             let step = fan_step(l.hand_span, cw, count);
             for (i, id) in cards.iter().enumerate() {
@@ -954,7 +997,7 @@ impl Table<'_> {
         for (row, pieces) in list.chunks(l.field_capacity).enumerate() {
             let count = pieces.len() as f32;
             let pitch = ((l.w - 12.) / count)
-                .min((l.lane - 8.) / 1.35 + 10.)
+                .min(((l.lane - 8.) / 1.35 + 10.).max(46.))
                 .min(148.);
             let width = (pitch - 8.).max(38.);
             let height = (width * 1.4).min(l.lane - 6.);
@@ -1104,15 +1147,17 @@ pub(super) fn build_match_ui(
             }
         }
     }
-    let pad = (app.viewport.0 * app.layout.safe_margin_ratio).max(12.);
+    let available = app.ui_bounds().size().floor();
+    let commands = CommandBar::new(available, app.form_factor == DeviceFormFactor::Handheld);
+    let scroll_height = (available.y - commands.height() - 8.).max(1.);
     let own = view
         .permanents
         .iter()
         .filter(|p| p.controller == view.viewer)
         .count();
     let l = Layout::new(
-        app.viewport.0 - pad * 2.,
-        app.viewport.1 - pad * 2.,
+        available.x,
+        scroll_height,
         view.permanents.len() - own,
         own,
         view.my_hand.len(),
@@ -1131,57 +1176,80 @@ pub(super) fn build_match_ui(
     } else {
         &app.status_banner
     };
+    root.spawn((
+        Node {
+            width: Val::Percent(100.),
+            height: Val::Px(scroll_height),
+            flex_shrink: 0.,
+            overflow: Overflow {
+                x: OverflowAxis::Hidden,
+                y: OverflowAxis::Scroll,
+            },
+            ..default()
+        },
+        navigation::ScrollArea(0),
+        navigation::saved_scroll(app, 0),
+    ))
+    .with_children(|scroll| {
+        scroll
+            .spawn(Node {
+                width: Val::Px(l.w),
+                height: Val::Px(l.h),
+                flex_shrink: 0.,
+                ..default()
+            })
+            .with_children(|board| {
+                crest(board, art, &view, view.viewer.opponent(), 0., &l);
+                enemy_hand(board, art, view.opp_hand_count, &l);
+                table.lane(board, view.viewer.opponent());
+                phases(board, art, &view, &l);
+                table.lane(board, view.viewer);
+                let offset = if l.short {
+                    (l.hand_height - 45.) * 0.5
+                } else {
+                    0.
+                };
+                crest(board, art, &view, view.viewer, l.local_bar + offset, &l);
+                let (text_y, text_w) = if l.short {
+                    (l.field_top - 14., l.w - 352.)
+                } else if l.w < 675. {
+                    (l.local_bar + 51., l.w - 4.)
+                } else {
+                    (l.local_bar + 8., l.w - 382.)
+                };
+                let text_h = if l.short { 15. } else { 34. };
+                board
+                    .spawn((
+                        slot((l.w - text_w) * 0.5, text_y, text_w, text_h),
+                        BackgroundColor(INK.with_alpha(0.76)),
+                        BorderRadius::all(Val::Px(10.)),
+                        ZIndex(18),
+                    ))
+                    .with_children(|label| {
+                        caption(
+                            label,
+                            &art.body,
+                            status,
+                            if l.short {
+                                11.
+                            } else if l.compact {
+                                12.
+                            } else {
+                                14.
+                            },
+                            PALE,
+                        );
+                    });
+                table.hand(board);
+            });
+    });
     root.spawn(Node {
-        width: Val::Px(l.w),
-        height: Val::Px(l.h),
+        width: Val::Px(commands.width),
+        height: Val::Px(commands.height()),
         flex_shrink: 0.,
         ..default()
     })
-    .with_children(|board| {
-        crest(board, art, &view, view.viewer.opponent(), 0., &l);
-        enemy_hand(board, art, view.opp_hand_count, &l);
-        table.lane(board, view.viewer.opponent());
-        phases(board, art, &view, &l);
-        table.lane(board, view.viewer);
-        let offset = if l.short {
-            (l.hand_height - 45.) * 0.5
-        } else {
-            0.
-        };
-        crest(board, art, &view, view.viewer, l.local_bar + offset, &l);
-        let (text_y, text_w) = if l.short {
-            (l.field_top - 14., l.w - 352.)
-        } else if l.w < 675. {
-            (l.local_bar + 51., l.w - 4.)
-        } else {
-            (l.local_bar + 8., l.w - 382.)
-        };
-        let text_h = if l.short { 15. } else { 34. };
-        board
-            .spawn((
-                slot((l.w - text_w) * 0.5, text_y, text_w, text_h),
-                BackgroundColor(INK.with_alpha(0.76)),
-                BorderRadius::all(Val::Px(10.)),
-                ZIndex(18),
-            ))
-            .with_children(|label| {
-                caption(
-                    label,
-                    &art.body,
-                    status,
-                    if l.short {
-                        11.
-                    } else if l.compact {
-                        12.
-                    } else {
-                        14.
-                    },
-                    PALE,
-                );
-            });
-        table.hand(board);
-        controls(board, app, &view, art, l.w, l.buttons);
-    });
+    .with_children(|row| controls(row, app, &view, art, &commands));
 }
 
 #[cfg(test)]
@@ -1191,12 +1259,21 @@ mod tests {
     #[test]
     fn opening_hand_and_controls_fit_both_rotations() {
         for (w, h) in [(360., 800.), (800., 360.), (1280., 800.), (430., 900.)] {
-            let board = Layout::new(w - 24., h - 24., 3, 3, 7);
-            assert!(board.h <= h - 23., "{w}x{h} {board:?}");
+            let size = Vec2::new(w - 56., h - 48.);
+            let commands = CommandBar::new(size, true);
+            let room = size.y - commands.height() - 8.;
+            let board = Layout::new(size.x, room, 3, 3, 7);
+            assert!(board.h <= room + 0.5, "{w}x{h} {board:?}");
+            for i in 0..7 {
+                let rect = commands.rect(i);
+                assert!(rect.width() >= 48. && rect.height() >= 48.);
+                assert!(rect.min.x >= 0. && rect.max.x <= size.x + 0.1);
+                assert!(rect.min.y >= 0. && rect.max.y <= commands.height());
+            }
             assert!(board.hand_capacity >= 7);
             assert!(board.field_capacity >= 3);
             assert!(board.hand_top > board.local_field);
-            assert!(board.buttons > board.hand_top);
+            assert!(board.h > board.hand_top);
         }
     }
 

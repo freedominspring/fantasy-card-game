@@ -30,8 +30,8 @@ impl ActivePlayTimer {
             return;
         }
         let allowable = (IDLE_PAUSE_SECS - self.idle_secs).min(delta_secs);
-        self.current_match_secs += allowable;
-        self.idle_secs += delta_secs;
+        self.current_match_secs = self.current_match_secs.saturating_add(allowable);
+        self.idle_secs = self.idle_secs.saturating_add(delta_secs);
     }
 
     pub fn needs_idle_prompt(&self) -> bool {
@@ -47,12 +47,16 @@ impl ActivePlayTimer {
     pub fn finish_match(&mut self, round_reached: u32, conceded: bool) -> u32 {
         let mut earned = 0;
         if !(conceded && round_reached < 3) {
-            self.accumulated_secs += self.current_match_secs;
-            while self.accumulated_secs >= SECONDS_PER_BOOSTER {
-                self.accumulated_secs -= SECONDS_PER_BOOSTER;
-                self.pending_boosters += 1;
-                earned += 1;
-            }
+            // Loaded timers may be damaged. Never loop once per pack or
+            // convert an impossible elapsed time into billions of rewards.
+            let total = self
+                .accumulated_secs
+                .saturating_add(self.current_match_secs);
+            earned = u32::try_from(total / SECONDS_PER_BOOSTER)
+                .unwrap_or(0)
+                .min(u32::MAX - self.pending_boosters);
+            self.accumulated_secs = total % SECONDS_PER_BOOSTER;
+            self.pending_boosters += earned;
         }
         self.current_match_secs = 0;
         self.idle_secs = 0;
@@ -431,6 +435,25 @@ pub fn simulate_set_exhaustion(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn damaged_timer_counters_cannot_overflow_or_stall_match_completion() {
+        let mut timer = ActivePlayTimer {
+            accumulated_secs: 60,
+            current_match_secs: u64::MAX,
+            pending_boosters: u32::MAX - 1,
+            ..Default::default()
+        };
+        timer.tick_active(1);
+        assert_eq!(timer.finish_match(3, false), 0);
+        assert_eq!(timer.pending_boosters, u32::MAX - 1);
+        assert_eq!(timer.current_match_secs, 0);
+        assert!(timer.accumulated_secs < SECONDS_PER_BOOSTER);
+
+        timer.current_match_secs = 2 * SECONDS_PER_BOOSTER;
+        assert_eq!(timer.finish_match(3, false), 1);
+        assert_eq!(timer.pending_boosters, u32::MAX);
+    }
 
     #[test]
     fn packs_have_distinct_non_basics_and_skip_cards_at_the_ownership_cap() {

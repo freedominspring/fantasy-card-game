@@ -72,14 +72,16 @@ impl QuestLog {
         self.refresh_on(Local::now().date_naive())
     }
 
-    fn next_goal(&self, seed: usize) -> Goal {
+    fn next_goal(&self, seed: usize) -> Option<Goal> {
+        // Older or damaged saves may already contain every goal. Stop after
+        // one full rotation so a replacement cannot hang the game.
         Goal::ALL
             .iter()
             .cycle()
             .skip(seed % Goal::ALL.len())
+            .take(Goal::ALL.len())
             .copied()
             .find(|g| !self.active.iter().any(|(current, _)| current == g))
-            .expect("at most six active goals")
     }
 
     fn refresh_on(&mut self, date: NaiveDate) -> bool {
@@ -97,7 +99,10 @@ impl QuestLog {
             if self.active.len() >= 6 {
                 break;
             }
-            self.active.push((self.next_goal(day as usize * 3), 0));
+            let Some(next) = self.next_goal((day as usize).wrapping_mul(3)) else {
+                break;
+            };
+            self.active.push((next, 0));
         }
         true
     }
@@ -106,7 +111,9 @@ impl QuestLog {
         if self.replaced || index >= self.active.len() {
             return false;
         }
-        let next = self.next_goal(self.last_day.unwrap_or_default() as usize);
+        let Some(next) = self.next_goal(self.last_day.unwrap_or_default() as usize) else {
+            return false;
+        };
         self.active[index] = (next, 0);
         self.replaced = true;
         true
@@ -148,6 +155,24 @@ impl QuestLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_when_every_goal_is_present_preserves_progress_and_daily_swap() {
+        let mut log = QuestLog {
+            active: Goal::ALL.into_iter().map(|g| (g, 1)).collect(),
+            ..Default::default()
+        };
+        let before = log.active.clone();
+        assert!(!log.replace(0));
+        assert_eq!(log.active, before);
+        assert!(!log.replaced);
+
+        let (available, _) = log.active.pop().unwrap();
+        assert!(log.replace(0));
+        assert_eq!(log.active[0], (available, 0));
+        assert!(log.replaced);
+    }
+
     #[test]
     fn daily_limit_and_rollback_survive_reload() {
         let mut log = QuestLog::default();

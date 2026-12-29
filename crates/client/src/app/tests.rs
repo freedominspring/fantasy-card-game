@@ -162,10 +162,88 @@ fn sync_guest(app: &mut App) {
     a.match_mode = MatchMode::LanGuest;
 }
 
+fn android(code: u32) -> KeyCode {
+    use bevy::input::keyboard::NativeKeyCode;
+    KeyCode::Unidentified(NativeKeyCode::Android(code))
+}
+
+#[test]
+fn pass_opens_a_required_discard_without_choosing_a_card() {
+    let mut app = harness();
+    start(&mut app, PlayerId::P0);
+    {
+        let mut a = st(&mut app);
+        let g = a.match_state.as_mut().unwrap();
+        g.phase = Phase::CloseDiscard;
+        g.players[0].hand = vec!["0001".to_owned(); 8];
+    }
+    refresh(&mut app);
+    key(&mut app, KeyCode::Space);
+    let a = st(&mut app);
+    let choices = &a.picker.as_ref().unwrap().options;
+    assert!(!choices.is_empty());
+    assert!(choices
+        .iter()
+        .all(|o| matches!(o.action, Action::DiscardCard { .. })));
+    assert_eq!(a.match_state.as_ref().unwrap().players[0].hand.len(), 8);
+}
+
+#[test]
+fn android_back_during_a_pass_tap_keeps_the_match_and_passes_once() {
+    let mut app = harness();
+    st(&mut app).form_factor = DeviceFormFactor::Handheld;
+    start(&mut app, PlayerId::P0);
+    refresh(&mut app);
+
+    let pass = entity_for(&mut app, &UiAction::PassPriority);
+    app.world_mut()
+        .entity_mut(pass)
+        .insert(Interaction::Pressed);
+    key(&mut app, android(4));
+    assert_eq!(st(&mut app).screen, AppScreen::Match);
+    // With no attackers, a single pass advances FirstBuild to SecondBuild.
+    assert_eq!(
+        st(&mut app).match_state.as_ref().unwrap().phase,
+        Phase::SecondBuild
+    );
+}
+
+#[test]
+fn handheld_back_closes_the_picker_then_focuses_menu_without_activating_it() {
+    let mut app = harness();
+    st(&mut app).form_factor = DeviceFormFactor::Handheld;
+    start(&mut app, PlayerId::P0);
+    refresh(&mut app);
+    key(&mut app, KeyCode::KeyL);
+    assert!(st(&mut app).picker.is_some());
+    key(&mut app, android(4));
+    assert!(st(&mut app).picker.is_none());
+    for _ in 0..2 {
+        key(&mut app, android(4));
+        assert_eq!(st(&mut app).screen, AppScreen::Match);
+        assert_eq!(focused(&app), Some(key_of(&UiAction::BackToMenu)));
+    }
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(st(&mut app).screen, AppScreen::MainMenu);
+}
+
+#[test]
+fn controller_b_and_tv_remote_back_still_leave_the_match() {
+    for (device, code) in [
+        (DeviceFormFactor::Handheld, 97),
+        (DeviceFormFactor::AndroidTv, 4),
+    ] {
+        let mut app = harness();
+        st(&mut app).form_factor = device;
+        start(&mut app, PlayerId::P0);
+        refresh(&mut app);
+        key(&mut app, android(code));
+        assert_eq!(st(&mut app).screen, AppScreen::MainMenu);
+    }
+}
+
 #[test]
 fn android_remote_and_gamepad_can_open_and_close_the_tutorial_without_gilrs() {
-    use bevy::input::keyboard::NativeKeyCode;
-    let android = |code| KeyCode::Unidentified(NativeKeyCode::Android(code));
     let mut app = harness();
     focus(&mut app, UiAction::OpenTutorial, false);
     for (select, back) in [(23, 4), (96, 97)] {

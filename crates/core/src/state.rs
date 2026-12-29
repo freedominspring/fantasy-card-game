@@ -234,6 +234,17 @@ pub struct StackItem {
     pub target: TargetChoice,
 }
 
+/// Public combat damage after prevention. Preserve the source even if it dies
+/// or combat is cleared before the next frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerHit {
+    pub source: PermanentId,
+    pub card_id: String,
+    pub name: String,
+    pub defender: PlayerId,
+    pub amount: u32,
+}
+
 /// Pending combat state during the Battle phase.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CombatState {
@@ -378,6 +389,9 @@ pub struct GameState {
     pub night_forced_until_eot: bool,
     pub stack: Vec<StackItem>,
     pub combat: CombatState,
+    /// Only hits from the most recently accepted action, in resolution order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub player_hits: Vec<PlayerHit>,
     pub result: Option<GameResult>,
     pub rng: GameRng,
     pub log: Vec<ActionLogEntry>,

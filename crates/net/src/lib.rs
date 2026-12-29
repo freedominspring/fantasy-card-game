@@ -255,6 +255,9 @@ pub struct PlayerView {
     pub time_of_day: TimeOfDay,
     pub stack: Vec<StackItem>,
     pub combat: CombatState,
+    /// Public sources only. Do not transmit the engine's private event stream.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub player_hits: Vec<fcg_core::state::PlayerHit>,
     pub result: Option<GameResult>,
     pub last_seq: u64,
     /// Engine-legal actions for the viewer. Empty unless the viewer has priority.
@@ -293,6 +296,7 @@ impl PlayerView {
             time_of_day: state.time_of_day,
             stack: state.stack.clone(),
             combat: state.combat.clone(),
+            player_hits: state.player_hits.clone(),
             result: state.result,
             last_seq: state.log.len() as u64,
             legal_actions: Vec::new(),
