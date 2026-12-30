@@ -7,9 +7,9 @@
 //! + board evaluation cutoff, accumulating statistics over the root legal actions.
 
 use crate::eval::{eval_to_win_prob, evaluate_state};
-use fcg_core::card::CardDatabase;
+use fcg_core::card::{CardDatabase, CardType};
 use fcg_core::rng::GameRng;
-use fcg_core::state::{Action, GameResult, GameState, PlayerId};
+use fcg_core::state::{Action, GameResult, GameState, Phase, PlayerId};
 use std::time::{Duration, Instant};
 
 /// AI difficulty levels with phone-friendly per-move budgets.
@@ -77,6 +77,17 @@ impl MctsConfig {
 /// This policy never restricts legal moves for a human player.
 fn candidate_actions(db: &CardDatabase, state: &GameState) -> Vec<Action> {
     let mut actions = state.legal_actions(db);
+    // A short rollout can value retaining a basic land in hand more than
+    // developing mana, especially if no soldier can be played this turn.
+    // Don't pass a build phase while a free basic land drop is available.
+    if actions.iter().any(|action| match action {
+        Action::PlayLand { hand_index } => db
+            .get(&state.player(state.priority_player).hand[*hand_index])
+            .is_some_and(|def| def.is_basic_land()),
+        _ => false,
+    }) {
+        actions.retain(|act| !matches!(act, Action::PassPriority));
+    }
     for entry in state.log.iter().rev() {
         let Action::EquipGear { gear_id, .. } = entry.action else {
             break;
@@ -106,14 +117,11 @@ fn best_heuristic(db: &CardDatabase, state: &GameState, legal: Vec<Action>) -> A
         return legal.into_iter().next().unwrap_or(Action::PassPriority);
     }
 
-    let actor = state.priority_player;
     let mut best_action = legal[0].clone();
     let mut best_score = f64::NEG_INFINITY;
 
     for act in legal {
-        let mut sim = state.clone();
-        if sim.apply_action(db, act.clone()).is_ok() {
-            let mut score = evaluate_state(db, &sim, actor);
+        if let Some(mut score) = action_score(db, state, &act) {
             match act {
                 Action::PlayLand { .. } => score += 3.5,
                 Action::PlaySoldier { .. } => score += 1.2,
@@ -131,6 +139,47 @@ fn best_heuristic(db: &CardDatabase, state: &GameState, legal: Vec<Action>) -> A
     best_action
 }
 
+/// Give the Easy policy, search priors and rollouts the same view of an
+/// action. A declaration alone only taps attackers. Without projecting
+/// damage even lethal attacks can look worse than passing.
+fn action_score(db: &CardDatabase, state: &GameState, action: &Action) -> Option<f64> {
+    let mut sim = state.clone();
+    sim.apply_action(db, action.clone()).ok()?;
+    if matches!(action, Action::DeclareAttackers { .. }) {
+        project_combat(db, &mut sim);
+    }
+    Some(evaluate_state(db, &sim, state.priority_player))
+}
+
+/// Estimate damage with one legal blocker per attacker and no extra Replies.
+fn project_combat(db: &CardDatabase, sim: &mut GameState) {
+    // At most two response windows before damage, plus the initial
+    // attacker response and defender's block declaration.
+    for _ in 0..4 {
+        if sim.phase != Phase::BattleDeclareBlockers || sim.is_over() {
+            break;
+        }
+        let action = if sim.priority_player != sim.active_player && sim.combat.blockers.is_empty() {
+            let mut assignments = Vec::new();
+            for &attacker in &sim.combat.attackers {
+                let blockers = sim.legal_blockers_for_attacker(db, sim.priority_player, attacker);
+                if let Some(blocker) = blockers
+                    .into_iter()
+                    .find(|id| !assignments.iter().any(|(used, _)| used == id))
+                {
+                    assignments.push((blocker, attacker));
+                }
+            }
+            Action::DeclareBlockers { assignments }
+        } else {
+            Action::PassPriority
+        };
+        if sim.apply_action(db, action).is_err() {
+            break;
+        }
+    }
+}
+
 /// Fast epsilon-greedy rollout policy: 75% picks a top-scoring move, 25% explores.
 fn choose_rollout_action(db: &CardDatabase, state: &GameState, rng: &mut GameRng) -> Action {
     let legal = candidate_actions(db, state);
@@ -142,14 +191,11 @@ fn choose_rollout_action(db: &CardDatabase, state: &GameState, rng: &mut GameRng
         return legal[idx].clone();
     }
     // Evaluate up to 6 sampled candidate actions for fast, smart rollouts
-    let actor = state.priority_player;
     let mut best = legal[0].clone();
     let mut best_score = f64::NEG_INFINITY;
     let step = (legal.len() / 6).max(1);
     for act in legal.iter().step_by(step) {
-        let mut sim = state.clone();
-        if sim.apply_action(db, act.clone()).is_ok() {
-            let sc = evaluate_state(db, &sim, actor);
+        if let Some(sc) = action_score(db, state, act) {
             if sc > best_score {
                 best_score = sc;
                 best = act.clone();
@@ -218,12 +264,7 @@ pub fn choose_action(
     let mut arms: Vec<RootArm> = legal
         .into_iter()
         .map(|act| {
-            let mut sim = state.clone();
-            let prior = if sim.apply_action(db, act.clone()).is_ok() {
-                eval_to_win_prob(evaluate_state(db, &sim, actor))
-            } else {
-                0.0
-            };
+            let prior = action_score(db, state, &act).map_or(0., eval_to_win_prob);
             RootArm {
                 action: act,
                 visits: 0,
@@ -232,6 +273,25 @@ pub fn choose_action(
             }
         })
         .collect();
+
+    // Don't end a turn with an empty army when a soldier improves our
+    // board. Keep passing available for bad targets, responses and for
+    // tactical decisions once we already have a defender.
+    if state.phase == Phase::SecondBuild
+        && state.stack.is_empty()
+        && !state
+            .permanents
+            .iter()
+            .any(|p| p.controller == actor && p.card_type == CardType::Soldier)
+    {
+        let current = eval_to_win_prob(evaluate_state(db, state, actor));
+        if arms
+            .iter()
+            .any(|arm| matches!(arm.action, Action::PlaySoldier { .. }) && arm.prior > current)
+        {
+            arms.retain(|arm| !matches!(arm.action, Action::PassPriority));
+        }
+    }
 
     let deadline = config
         .time_budget_ms

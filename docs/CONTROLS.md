@@ -28,6 +28,12 @@ Connect a gamepad before launch or during play. Look for a bright outline on the
 
 Under **Settings → Controller**, select an action and press the desired button. Preview both assignments before accepting a swap. Click the right stick to cancel button capture. The D-pad and stick clicks stay fixed. The stick dead zone starts at 45% and can be adjusted from 20% to 80%. Use **Restore defaults** to reset the controls. These settings live in `controller.json` alongside the player save.
 
+## When a duel pauses
+
+The turn belongs to the active player. During a rival's turn you may still need to choose blockers or respond to a spell. Read the prompt beside the phases. Open **Moves** to choose an action or **Pass** to decline. At the end of your turn **Discard** lets you choose a card to discard.
+
+**Auto on** is the default. It passes only when Pass is the sole legal move. It waits for any actual block, reply or discard choice. Use **View**, **F** or the **Auto** button to switch to manual play. When the board says **Pass to continue**, press **X**, Space or the Pass button.
+
 The duel menu starts on **Resume**. Leaving or conceding requires a separate confirmation. Solo opponents wait while the menu is open. LAN matches stay live. Disconnecting a controller keeps the current match open. LAN hosts can be selected from the list or entered with the on-screen number pad.
 
 ## Touch, keyboard and Android Back

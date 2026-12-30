@@ -148,6 +148,7 @@ impl GameAppState {
             self.status_banner = "LAN duel. You are player 2.".into();
         }
         cinematics::guest_update(self, &view);
+        self.auto_pass_cooldown = 0.5;
         self.lan.guest_view = Some(view);
     }
 

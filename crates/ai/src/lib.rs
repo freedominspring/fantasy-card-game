@@ -23,7 +23,7 @@ mod tests {
     use fcg_core::card::{CardDatabase, Faction};
     use fcg_core::deck::{build_starter_deck, validate_deck};
     use fcg_core::rng::GameRng;
-    use fcg_core::state::{GameState, PlayerId};
+    use fcg_core::state::{Action, GameState, Phase, PlayerId, TargetChoice};
 
     fn load_db() -> CardDatabase {
         let json = include_str!("../../../data/cards.json");
@@ -86,9 +86,80 @@ mod tests {
     }
 
     #[test]
-    fn free_gear_does_not_keep_the_ai_in_build_forever() {
-        use fcg_core::state::{Action, Phase, TargetChoice};
+    fn ai_uses_available_basic_lands_and_develops_an_empty_board() {
+        let db = load_db();
+        for cfg in [
+            MctsConfig::for_difficulty(Difficulty::Easy),
+            MctsConfig::deterministic(Difficulty::Normal, 25, 6),
+            MctsConfig::deterministic(Difficulty::Hard, 60, 8),
+        ] {
+            let mut rng = GameRng::new(4);
+            let mut state = GameState::new(
+                &db,
+                build_starter_deck(&db, Faction::Frost),
+                build_starter_deck(&db, Faction::Ember),
+                rng.next_u64(),
+            )
+            .unwrap();
+            while state.active_player == PlayerId::P0 {
+                state.apply_action(&db, Action::PassPriority).unwrap();
+            }
+            // On this seed Normal used to pass both builds despite holding
+            // three Sand Dunes. No other card is playable without a land.
+            assert!(matches!(
+                choose_action(&db, &state, cfg, &mut rng),
+                Action::PlayLand { .. }
+            ));
+            // Even on a later turn with no army, don't end the turn
+            // instead of summoning a playable soldier.
+            state.phase = Phase::SecondBuild;
+            state.player_mut(PlayerId::P1).hand = vec!["0001".into()];
+            state.player_mut(PlayerId::P1).essence.ember = 2;
+            let soldier = choose_action(&db, &state, cfg, &mut rng);
+            assert!(matches!(soldier, Action::PlaySoldier { .. }));
+            state.apply_action(&db, soldier).unwrap();
+            assert_eq!(
+                choose_action(&db, &state, cfg, &mut rng),
+                Action::PassPriority
+            );
+        }
+    }
 
+    #[test]
+    fn easy_attacks_an_open_board_before_and_at_lethal() {
+        let db = load_db();
+        let deck = build_starter_deck(&db, Faction::Ember);
+        let mut state = GameState::new(&db, deck.clone(), deck, 17).unwrap();
+        let actor = state.active_player;
+        state.player_mut(actor).hand = vec!["0001".into()];
+        state.player_mut(actor).essence.ember = 2;
+        state
+            .apply_action(
+                &db,
+                Action::PlaySoldier {
+                    hand_index: 0,
+                    target: TargetChoice::None,
+                },
+            )
+            .unwrap();
+        state.permanents[0].summoning_sick = false;
+        state.apply_action(&db, Action::PassPriority).unwrap();
+        assert_eq!(state.phase, Phase::BattleDeclareAttackers);
+        for life in [20, 3] {
+            state.player_mut(actor.opponent()).life = life;
+            let action = choose_heuristic_action(&db, &state);
+            assert_eq!(
+                action,
+                Action::DeclareAttackers {
+                    attackers: vec![state.permanents[0].id]
+                }
+            );
+            state.clone().apply_action(&db, action).unwrap();
+        }
+    }
+
+    #[test]
+    fn free_gear_does_not_keep_the_ai_in_build_forever() {
         let db = load_db();
         let deck = build_starter_deck(&db, Faction::Ember);
         let mut state = GameState::new(&db, deck.clone(), deck, 17).unwrap();

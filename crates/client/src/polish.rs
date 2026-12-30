@@ -388,17 +388,9 @@ pub fn should_auto_pass(
     if !enabled || state.is_over() || state.priority_player != actor {
         return false;
     }
-    if state.phase == fcg_core::state::Phase::BattleDeclareAttackers
-        || state.phase == fcg_core::state::Phase::BattleDeclareBlockers
-        || state.phase == fcg_core::state::Phase::CloseDiscard
-    {
-        // Combat and discard decisions are always left to the player.
-        if state.phase != fcg_core::state::Phase::CloseDiscard {
-            return false;
-        }
-    }
-    let legal = state.legal_actions(db);
-    !legal.is_empty() && legal.iter().all(|a| matches!(a, Action::PassPriority))
+    // Block is a response window even when the defender has no legal
+    // blockers. Keep the window open only for actual choices.
+    fcg_core::ux::forced_pass(state.phase, &state.legal_actions(db))
 }
 
 /// On-screen numpad keys for entering a LAN host IP on phones and TVs.

@@ -2,7 +2,14 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.8.1] - 2026-12-30
+
+- Fixed a stall on the rival's turn when Pass was the only legal move during combat. Auto-pass starts on. Turn it off to step through every response.
+- AI opponents use available basic lands, deploy a useful first soldier and account for combat damage when deciding whether to attack. Rejected AI actions now have a legal fallback.
+- Fixed automatic payment that could spend life unnecessarily, miss valid color combinations or tap the same land twice for a single ability.
+- Added opening-turn checks to the Windows release tests. Update both devices to 0.8.1 for LAN play.
+
+## [0.8.0 builds 4–5] - 2026-12-30
 
 - Added a gamepad dashboard, animated focus, contextual prompts, direct zone navigation, smooth scrolling and saved controller settings. Android now handles native joystick axes, triggers and controller connection changes.
 - Added a duel menu that pauses solo play and asks for confirmation before leaving or conceding. LAN matches stay live.

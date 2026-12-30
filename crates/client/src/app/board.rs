@@ -461,8 +461,10 @@ fn controls(
 ) {
     let w = bar.width;
     let compact = bar.compact;
-    let my_turn = view.priority_player == view.viewer;
-    let pass = if my_turn && view.phase == Phase::CloseDiscard {
+    let my_turn = view.priority_player == view.viewer && !view.legal_actions.is_empty();
+    let pass = if !my_turn {
+        "Waiting"
+    } else if view.phase == Phase::CloseDiscard {
         "Discard"
     } else if w < 805. {
         "Pass"
@@ -490,7 +492,11 @@ fn controls(
         (
             "No blocks",
             UiAction::NoBlocks,
-            my_turn && view.phase == Phase::BattleDeclareBlockers,
+            my_turn
+                && view.phase == Phase::BattleDeclareBlockers
+                && view.active_player != view.viewer
+                && view.combat.blockers.is_empty()
+                && view.stack.is_empty(),
         ),
         (pass, UiAction::PassPriority, my_turn),
     ];
@@ -813,22 +819,44 @@ impl Layout {
     }
 }
 
-fn phases(b: &mut ChildBuilder, art: &Art, view: &PlayerView, l: &Layout) {
+fn priority_prompt(view: &PlayerView, auto_pass: bool) -> &'static str {
+    if view.viewer != view.priority_player {
+        "Rival priority"
+    } else if view.legal_actions.is_empty() {
+        "Waiting"
+    } else if view.phase == Phase::CloseDiscard {
+        "Choose discard"
+    } else if view.can_auto_pass() {
+        if auto_pass {
+            "Auto-passing"
+        } else {
+            "Pass to continue"
+        }
+    } else if view
+        .legal_actions
+        .iter()
+        .any(|a| matches!(a, Action::DeclareBlockers { .. }))
+    {
+        "Block or pass"
+    } else if !view.stack.is_empty() || view.phase == Phase::BattleDeclareBlockers {
+        "Reply or pass"
+    } else {
+        "Your priority"
+    }
+}
+
+fn phases(b: &mut ChildBuilder, art: &Art, view: &PlayerView, l: &Layout, auto_pass: bool) {
     let mine = view.viewer == view.priority_player;
     let turn = if view.active_player == view.viewer {
         "Your turn"
     } else {
         "Rival's turn"
     };
-    let priority = if mine {
-        "Your priority"
-    } else {
-        "Rival priority"
-    };
+    let priority = priority_prompt(view, auto_pass);
     let stack = if view.stack.is_empty() {
         String::new()
     } else {
-        format!("  /  Stack {}", view.stack.len())
+        format!(" · {}", view.stack.len())
     };
     let tone = if mine { SEA } else { FIRE };
     let w = l.w;
@@ -1262,7 +1290,7 @@ pub(super) fn build_match_ui(
                 crest(board, art, &view, view.viewer.opponent(), 0., &l);
                 enemy_hand(board, art, view.opp_hand_count, &l);
                 table.lane(board, view.viewer.opponent());
-                phases(board, art, &view, &l);
+                phases(board, art, &view, &l, app.auto_pass);
                 table.lane(board, view.viewer);
                 let offset = if l.short {
                     (l.hand_height - 45.) * 0.5

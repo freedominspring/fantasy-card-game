@@ -312,11 +312,7 @@ impl PlayerView {
     pub fn can_auto_pass(&self) -> bool {
         self.priority_player == self.viewer
             && self.result.is_none()
-            && !matches!(
-                self.phase,
-                Phase::BattleDeclareAttackers | Phase::BattleDeclareBlockers | Phase::CloseDiscard
-            )
-            && self.legal_actions == [Action::PassPriority]
+            && fcg_core::ux::forced_pass(self.phase, &self.legal_actions)
     }
 
     /// Build the viewer's projection together with that viewer's legal actions.
@@ -631,7 +627,12 @@ mod tests {
         assert!(!view.can_auto_pass());
         view.priority_player = PlayerId::P1;
         view.phase = Phase::BattleDeclareBlockers;
+        assert!(view.can_auto_pass());
+        view.legal_actions.push(Action::DeclareBlockers {
+            assignments: vec![(3, 2)],
+        });
         assert!(!view.can_auto_pass());
+        view.legal_actions.pop();
         view.phase = Phase::FirstBuild;
         view.legal_actions.push(Action::PlayLand { hand_index: 0 });
         assert!(!view.can_auto_pass());
