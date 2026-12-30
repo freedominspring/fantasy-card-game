@@ -116,6 +116,9 @@ pub struct CampaignScreenState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeckPanel {
     Collection,
+    New,
+    Swap,
+    Search,
     Saved,
     Build,
     Rename(usize),
@@ -141,6 +144,9 @@ pub struct CollectionScreenState {
     pub targets: [usize; 4],
     pub deck_name: String,
     pub filters: [usize; 5],
+    pub show_filters: bool,
+    pub query: String,
+    pub swap_in: String,
     pub page: usize,
     pub selected_card_id: String,
     pub status_message: String,
@@ -150,7 +156,7 @@ impl Default for CollectionScreenState {
     fn default() -> Self {
         Self {
             filter_faction: None,
-            owned_only: false,
+            owned_only: true,
             deck_only: false,
             panel: DeckPanel::Collection,
             confirmation: None,
@@ -159,9 +165,12 @@ impl Default for CollectionScreenState {
             targets: crate::profile::DEFAULT_DECK_TARGETS,
             deck_name: String::new(),
             filters: [0; 5],
+            show_filters: false,
+            query: String::new(),
+            swap_in: String::new(),
             page: 0,
             selected_card_id: "0001".to_string(),
-            status_message: "Select a card to inspect supply cap or edit your 40-card deck.".into(),
+            status_message: String::new(),
         }
     }
 }

@@ -15,7 +15,7 @@ pub(super) struct NavContext {
 pub(super) fn context(app: &GameAppState) -> NavContext {
     let layer = if app.tutorial_open {
         2
-    } else if app.screen == AppScreen::Match && app.picker.is_some() {
+    } else if app.screen == AppScreen::Match && (app.picker.is_some() || app.match_menu.is_some()) {
         1
     } else {
         0
@@ -43,9 +43,8 @@ pub(super) struct FocusNav {
     saved: Vec<SavedFocus>,
     scroll: [f32; 3],
     pub follow: bool,
-    stick: i8,
-    stick_since: Option<Instant>,
-    stick_repeat: bool,
+    pub console: bool,
+    repeat: DirectionRepeat,
     pub inspecting: bool,
     pub(super) touch: Option<(u64, Vec2)>,
     applied_scroll: HashMap<Entity, f32>,
@@ -82,6 +81,7 @@ pub(super) fn allowed(app: &GameAppState, action: &UiAction) -> bool {
                 | UiAction::TutorialToggleDeep
                 | UiAction::TutorialClose
         ),
+        1 if app.match_menu.is_some() => matches!(action, UiAction::Menu(_)),
         1 => matches!(action, UiAction::PickerChoose(_) | UiAction::PickerCancel),
         _ => !matches!(
             action,
@@ -89,6 +89,8 @@ pub(super) fn allowed(app: &GameAppState, action: &UiAction) -> bool {
                 | UiAction::TutorialPrev
                 | UiAction::TutorialToggleDeep
                 | UiAction::TutorialClose
+                | UiAction::Menu(_)
+                | UiAction::CloseInspect
                 | UiAction::PickerChoose(_)
                 | UiAction::PickerCancel
         ),
@@ -186,6 +188,8 @@ pub(super) fn selected(app: &mut GameAppState, controls: &[Control]) -> Option<u
     } else {
         let preferred = |c: &Control| match c.action {
             UiAction::TutorialNext => app.tutorial_open,
+            UiAction::Menu(console::MenuAction::Resume | console::MenuAction::Cancel) => true,
+            _ if app.screen == AppScreen::CollectionDeckBuilder => decks::preferred(app, &c.action),
             UiAction::PlayHandCard(0) => app.screen == AppScreen::Match,
             _ => false,
         };
@@ -202,9 +206,61 @@ fn set_focus(app: &mut GameAppState, controls: &[Control], idx: usize) {
     }
     app.nav.key = Some(c.key.clone());
     app.nav.index = idx;
+    if app.nav.visible {
+        decks::focus_card(app, &c.action);
+    }
     if let UiAction::PickerChoose(i) = c.action {
         app.picker_focus = i;
     }
+}
+
+/// Cycle across the hand, allied field, opponent and action bar. Keep a
+/// predictable default in each region even with one empty side or many tokens.
+fn duel_zone(
+    app: &GameAppState,
+    controls: &[Control],
+    current: usize,
+    next: bool,
+) -> Option<usize> {
+    if app.screen != AppScreen::Match || context(app).layer != 0 {
+        return None;
+    }
+    let own = app.local_actor();
+    let permanents = if app.match_mode == MatchMode::LanGuest {
+        app.lan.guest_view.as_ref()?.permanents.as_slice()
+    } else {
+        app.match_state.as_ref()?.permanents.as_slice()
+    };
+    let zone = |action: &UiAction| match action {
+        UiAction::PlayHandCard(_) => 0,
+        UiAction::PermanentClicked(id) => {
+            if permanents
+                .iter()
+                .any(|p| p.id == *id && p.controller == own)
+            {
+                1
+            } else {
+                2
+            }
+        }
+        _ => 3,
+    };
+    let start = zone(&controls[current].action);
+    for distance in 1..4 {
+        let target = (start + if next { distance } else { 4 - distance }) % 4;
+        if target == 3 {
+            if let Some(i) = controls
+                .iter()
+                .position(|c| matches!(c.action, UiAction::PassPriority))
+            {
+                return Some(i);
+            }
+        }
+        if let Some(i) = controls.iter().position(|c| zone(&c.action) == target) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn spatial(controls: &[Control], idx: usize, down: bool) -> Option<usize> {
@@ -264,7 +320,12 @@ pub(super) fn card_for(app: &GameAppState, action: &UiAction) -> Option<String> 
     let card = match action {
         UiAction::PlayHandCard(i) => hand().get(*i).cloned(),
         UiAction::PermanentClicked(id) => perm(*id),
-        UiAction::SelectCard(id)
+        UiAction::Deck(
+            decks::DeckAction::ToggleLock(id)
+            | decks::DeckAction::Replace(id)
+            | decks::DeckAction::Swap(id),
+        )
+        | UiAction::SelectCard(id)
         | UiAction::AddCardToDeck(id)
         | UiAction::RemoveCardFromDeck(id)
         | UiAction::InspectCard(id) => Some(id.clone()),
@@ -298,10 +359,56 @@ fn close_inspection(app: &mut GameAppState) {
     }
 }
 
+pub(super) fn system_back(app: &mut GameAppState, tree: &UiTree) {
+    let controls = tree.controls(app);
+    if app.nav.inspecting || context(app).layer != 0 {
+        handle(app, SemanticUiAction::Back, &controls);
+    } else if let Some(i) = controls
+        .iter()
+        .position(|c| matches!(c.action, UiAction::BackToMenu))
+    {
+        app.nav.visible = true;
+        set_focus(app, &controls, i);
+    }
+}
+
 pub(super) fn handle(app: &mut GameAppState, input: SemanticUiAction, controls: &[Control]) {
     use SemanticUiAction as S;
-    let current = selected(app, controls);
     app.nav.visible = true;
+    let current = selected(app, controls);
+    let focused = current.map(|i| &controls[i].action);
+    if app.nav.inspecting
+        && matches!(
+            input,
+            S::Select
+                | S::Confirm
+                | S::PassPriority
+                | S::OpenMenu
+                | S::Target
+                | S::ToggleFullControl
+        )
+    {
+        close_inspection(app);
+        return;
+    }
+    if let Some(action) = decks::shortcut(app, input, focused) {
+        app.nav.pending.push(action);
+        return;
+    }
+    if app.controller_mode() && !app.tutorial_open && !app.nav.inspecting {
+        match input {
+            S::PassPriority if app.screen == AppScreen::MainMenu && !app.show_settings => {
+                app.nav.pending.push(UiAction::OpenCollection);
+                return;
+            }
+            S::OpenMenu if app.screen == AppScreen::MainMenu && !app.show_settings => {
+                app.nav.pending.push(UiAction::ToggleSettings);
+                return;
+            }
+            S::PassPriority if app.screen != AppScreen::Match => return,
+            _ => {}
+        }
+    }
 
     let manual_scroll = match input {
         S::ScrollHandLeft => Some(-1.0),
@@ -333,9 +440,18 @@ pub(super) fn handle(app: &mut GameAppState, input: SemanticUiAction, controls: 
                     S::NavigateDown => Some(true),
                     _ => None,
                 };
-                let next = vertical
-                    .and_then(|down| spatial(controls, i, down))
+                let zone = match input {
+                    S::CycleZoneNext | S::CycleZonePrev => {
+                        duel_zone(app, controls, i, input == S::CycleZoneNext)
+                    }
+                    _ => None,
+                };
+                let next = zone
+                    .or_else(|| vertical.and_then(|down| spatial(controls, i, down)))
                     .unwrap_or_else(|| (i as isize + delta).rem_euclid(len) as usize);
+                if i != next && app.controller_mode() {
+                    app.pending_sfx.push("ui_move".into());
+                }
                 set_focus(app, controls, next);
                 app.nav.follow = true;
                 if app.nav.inspecting {
@@ -355,8 +471,16 @@ pub(super) fn handle(app: &mut GameAppState, input: SemanticUiAction, controls: 
                 close_inspection(app);
             } else if app.tutorial_open {
                 app.nav.pending.push(UiAction::TutorialClose);
+            } else if app.match_menu.is_some() {
+                app.nav
+                    .pending
+                    .push(UiAction::Menu(console::MenuAction::Cancel));
             } else if context(app).layer == 1 {
                 app.nav.pending.push(UiAction::PickerCancel);
+            } else if app.pad_settings.open {
+                app.nav
+                    .pending
+                    .push(UiAction::Pad(pad_settings::Action::Back));
             } else if app.screen == AppScreen::MainMenu && app.show_settings {
                 app.nav.pending.push(UiAction::ToggleSettings);
             } else if app.screen == AppScreen::LanTrade {
@@ -379,12 +503,8 @@ pub(super) fn handle(app: &mut GameAppState, input: SemanticUiAction, controls: 
         S::OpenMenu => {
             if app.nav.inspecting || app.tutorial_open || context(app).layer == 1 {
                 handle(app, S::Back, controls);
-            } else if let Some(i) = controls
-                .iter()
-                .position(|c| matches!(c.action, UiAction::BackToMenu))
-            {
-                set_focus(app, controls, i);
-                app.nav.follow = true;
+            } else if app.screen == AppScreen::Match {
+                app.nav.pending.push(UiAction::BackToMenu);
             }
         }
         _ if app.screen == AppScreen::Match && context(app).layer == 0 => {
@@ -424,62 +544,89 @@ pub(super) fn saved_scroll(app: &GameAppState, layer: usize) -> ScrollPosition {
     }
 }
 
+/// Navigate immediately, then repeat only directions. Face buttons such as
+/// Pass and Confirm always need a new press, even across a screen transition.
+#[derive(Default, Debug)]
+struct DirectionRepeat {
+    held: Option<SemanticUiAction>,
+    remaining: f32,
+}
+
+impl DirectionRepeat {
+    fn tick(
+        &mut self,
+        direction: Option<SemanticUiAction>,
+        elapsed: f32,
+    ) -> Option<SemanticUiAction> {
+        if direction != self.held {
+            self.held = direction;
+            self.remaining = 0.36;
+            return direction;
+        }
+        let direction = direction?;
+        self.remaining -= elapsed.min(0.1);
+        if self.remaining > 0. {
+            return None;
+        }
+        self.remaining = 0.115;
+        Some(direction)
+    }
+}
+
 pub(super) fn stick_input(
     app: &mut GameAppState,
-    gamepads: &Query<&Gamepad>,
+    gamepads: &Query<(Entity, &Gamepad)>,
+    elapsed: f32,
 ) -> Option<SemanticUiAction> {
-    let mut direction = 0i8;
-    for gp in gamepads {
+    use SemanticUiAction as S;
+    let dz = app.input_router.bindings.stick_deadzone;
+    let mut direction = None;
+    for (_, gp) in gamepads {
+        // Repeating a direction handles both the D-pad and the stick. The
+        // first D-pad press is also sent via the regular button mapping.
+        let pad = [
+            (GamepadButton::DPadLeft, S::NavigateLeft),
+            (GamepadButton::DPadRight, S::NavigateRight),
+            (GamepadButton::DPadUp, S::NavigateUp),
+            (GamepadButton::DPadDown, S::NavigateDown),
+        ];
+        direction = pad
+            .into_iter()
+            .find_map(|(btn, act)| gp.pressed(btn).then_some(act));
+        if direction.is_some() {
+            break;
+        }
         let v = gp.left_stick();
-        if v.x.abs().max(v.y.abs()) >= 0.55 {
-            direction = if v.x.abs() > v.y.abs() {
-                if v.x > 0.0 {
-                    2
+        if v.is_finite() && v.abs().max_element() >= dz {
+            direction = Some(if v.x.abs() > v.y.abs() {
+                if v.x > 0. {
+                    S::NavigateRight
                 } else {
-                    1
+                    S::NavigateLeft
                 }
-            } else if v.y > 0.0 {
-                3
+            } else if v.y > 0. {
+                S::NavigateUp
             } else {
-                4
-            };
+                S::NavigateDown
+            });
+            break;
+        }
+        let y = gp.right_stick().y;
+        if y.is_finite() && y.abs() > dz {
+            app.input_router.mode = InputMode::Gamepad;
+            app.nav.visible = true;
+            scroll_by(
+                app,
+                -y.signum() * ((y.abs() - dz) / (1. - dz)) * 950. * elapsed.min(0.05),
+            );
             break;
         }
     }
-    if direction == 0 {
-        app.nav.stick = 0;
-        app.nav.stick_since = None;
-        return None;
+    let result = app.nav.repeat.tick(direction, elapsed);
+    if result.is_some() {
+        app.input_router.mode = InputMode::Gamepad;
     }
-    let fire = if direction != app.nav.stick {
-        app.nav.stick = direction;
-        app.nav.stick_since = Some(Instant::now());
-        app.nav.stick_repeat = false;
-        true
-    } else {
-        let delay = if app.nav.stick_repeat { 160 } else { 400 };
-        if app
-            .nav
-            .stick_since
-            .is_some_and(|t| t.elapsed().as_millis() >= delay)
-        {
-            app.nav.stick_since = Some(Instant::now());
-            app.nav.stick_repeat = true;
-            true
-        } else {
-            false
-        }
-    };
-    if !fire {
-        return None;
-    }
-    app.input_router.mode = InputMode::Gamepad;
-    match direction {
-        1 => Some(SemanticUiAction::NavigateLeft),
-        2 => Some(SemanticUiAction::NavigateRight),
-        3 => Some(SemanticUiAction::NavigateUp),
-        _ => Some(SemanticUiAction::NavigateDown),
-    }
+    result
 }
 
 pub(super) fn pointer_scroll(
@@ -493,12 +640,16 @@ pub(super) fn pointer_scroll(
             MouseScrollUnit::Pixel => -ev.y,
         };
         if d != 0.0 {
+            app.input_router.mode = InputMode::MouseKeyboard;
+            app.nav.visible = false;
             scroll_by(&mut app, d);
         }
     }
     for ev in touches.read() {
         match ev.phase {
             bevy::input::touch::TouchPhase::Started => {
+                app.input_router.mode = InputMode::Touch;
+                app.nav.visible = false;
                 app.nav.touch = Some((ev.id, ev.position));
             }
             bevy::input::touch::TouchPhase::Moved => {
@@ -560,7 +711,11 @@ pub(super) fn render_focus(tree: UiTree, mut render: FocusRender, mut app: ResMu
         if !render.highlights.contains(e) {
             render.commands.entity(e).insert((
                 FocusHighlight,
-                Outline::new(Val::Px(3.0), Val::Px(1.0), Color::srgb(0.30, 0.90, 1.0)),
+                Outline::new(
+                    Val::Px(if app.controller_mode() { 3.5 } else { 3. }),
+                    Val::Px(1.0),
+                    Color::srgb(0.52, 1., 0.92),
+                ),
             ));
         }
     }

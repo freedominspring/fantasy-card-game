@@ -441,6 +441,16 @@
       "volume": 0.5,
       "vibrato_hz": 4
     },
+    "ui_move": {
+      "wave": "Triangle",
+      "freq_start": 390,
+      "freq_end": 470,
+      "duration_ms": 32,
+      "attack_ms": 4,
+      "decay_ms": 28,
+      "volume": 0.14,
+      "vibrato_hz": 0
+    },
     "ui_click": {
       "wave": "Triangle",
       "freq_start": 520,

@@ -12,7 +12,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = []
-gui = ["dep:bevy"]
+gui = ["dep:bevy", "dep:jni", "dep:ndk-sys"]
 
 [[bin]]
 name = "fantasy-card-game"
@@ -63,3 +63,7 @@ version = "0.15"
 optional = true
 default-features = false
 features = ["android-native-activity"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21.1", optional = true }
+ndk-sys = { version = "0.6", optional = true }

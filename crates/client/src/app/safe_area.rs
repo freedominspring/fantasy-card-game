@@ -76,6 +76,12 @@ impl Insets {
 
 impl GameAppState {
     pub(super) fn ui_bounds(&self) -> Rect {
+        let mut bounds = self.safe_bounds();
+        bounds.max.y = (bounds.max.y - console::footer_height(self)).max(bounds.min.y + 1.);
+        bounds
+    }
+
+    pub(super) fn safe_bounds(&self) -> Rect {
         self.insets.bounds(
             self.viewport.into(),
             (self.viewport.0 * self.layout.safe_margin_ratio).max(12.),
@@ -98,6 +104,7 @@ pub(super) fn update(windows: Query<&Window, With<PrimaryWindow>>, mut app: ResM
         app.viewport = size.into();
         app.insets = insets;
         app.layout = LayoutSpec::compute(size.x as u32, size.y as u32, app.form_factor);
+        app.nav.follow = app.nav.visible;
         app.dirty = true;
     }
 }

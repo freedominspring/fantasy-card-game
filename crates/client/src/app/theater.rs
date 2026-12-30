@@ -335,6 +335,7 @@ fn interact(
     mut buttons: Query<(
         &Interaction,
         &mut ButtonSpring,
+        Has<navigation::FocusHighlight>,
         &mut BackgroundColor,
         &mut Transform,
     )>,
@@ -344,14 +345,19 @@ fn interact(
     } else {
         1. - (-18. * time.delta_secs()).exp()
     };
-    for (state, mut spring, mut bg, mut transform) in &mut buttons {
+    for (state, mut spring, focused, mut bg, mut transform) in &mut buttons {
         let target = match state {
-            Interaction::Hovered => 1.,
+            _ if focused && *state != Interaction::Pressed => 1.,
+            Interaction::Hovered if !app.controller_mode() => 1.,
             Interaction::Pressed => -1.,
             _ => 0.,
         };
         spring.amount += (target - spring.amount) * blend;
-        bg.0 = spring.base.mix(&GOLD, spring.amount.abs() * 0.19);
+        bg.0 = if focused && app.controller_mode() {
+            spring.base.mix(&SEA, spring.amount.abs() * 0.28)
+        } else {
+            spring.base.mix(&GOLD, spring.amount.abs() * 0.19)
+        };
         let scale = if app.reduced_motion {
             1.
         } else {
@@ -468,8 +474,20 @@ fn row(parent: &mut ChildBuilder, children: impl FnOnce(&mut ChildBuilder)) {
 }
 
 fn settings(col: &mut ChildBuilder, app: &GameAppState, art: &Art) {
+    if app.pad_settings.open {
+        return pad_settings::build(col, app, art);
+    }
     let audio = &app.audio_settings;
     label(col, "Settings", &art.serif, 30., GOLD);
+    choice(
+        col,
+        "Controller",
+        UiAction::Pad(pad_settings::Action::Open),
+        100.,
+        false,
+        true,
+        art,
+    );
     for (title, vol, make) in [
         (
             "Master",

@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Added a gamepad dashboard, animated focus, contextual prompts, direct zone navigation, smooth scrolling and saved controller settings. Android now handles native joystick axes, triggers and controller connection changes.
+- Added a duel menu that pauses solo play and asks for confirmation before leaving or conceding. LAN matches stay live.
+- Redesigned deck creation with a faction and card mix preview, automatic backups, ownership-aware swaps, a searchable card grid, and on-screen text entry for controllers and touch.
+
 ## [0.8.0] - 2026-12-29
 
 - Moved Pass to the centre of a fixed mobile command bar, increased touch target sizes and respected Android navigation insets. Android Back closes overlays or focuses Menu in a duel. Pass now opens the required discard choices.
