@@ -229,6 +229,103 @@ mod tests {
     }
 
     #[test]
+    fn tap_costs_cannot_spend_the_same_land_twice() {
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        let p = PlayerId::P0;
+        let shrine = put_permanent(&mut g, &db, p, "Rootbound Shrine", false);
+        for _ in 0..3 {
+            put_permanent(&mut g, &db, p, "Forest", false);
+        }
+        let activate = Action::ActivateAbility {
+            permanent_id: shrine,
+            ability_index: 1,
+            target: TargetChoice::None,
+        };
+        assert_eq!(
+            g.apply_action(&db, activate.clone()),
+            Err(RuleViolation::InsufficientEssence)
+        );
+        assert!(!g.legal_actions(&db).contains(&activate));
+        assert!(g.permanents.iter().all(|p| !p.tapped));
+        put_permanent(&mut g, &db, p, "Forest", false);
+        g.apply_action(&db, activate).unwrap();
+        assert_eq!(g.permanents.iter().filter(|p| p.tapped).count(), 5);
+        assert_eq!(g.permanents.iter().filter(|p| p.is_token).count(), 1);
+    }
+
+    #[test]
+    fn auto_tap_does_not_kill_a_player_with_enough_safe_lands() {
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        let p = PlayerId::P0;
+        g.player_mut(p).life = 1;
+        let painful = put_permanent(&mut g, &db, p, "Bronze Foundry", false);
+        for _ in 0..2 {
+            put_permanent(&mut g, &db, p, "Sand Dunes", false);
+        }
+        g.player_mut(p).hand.push("0001".into()); // Orc Foot Soldiers, 1 + E
+        g.apply_action(
+            &db,
+            Action::PlaySoldier {
+                hand_index: 0,
+                target: TargetChoice::None,
+            },
+        )
+        .unwrap();
+        assert_eq!(g.result, None);
+        assert_eq!(g.player(p).life, 1);
+        assert!(!g.permanent(painful).unwrap().tapped);
+    }
+
+    #[test]
+    fn auto_tap_keeps_flexible_sources_for_the_pips_that_need_them() {
+        let db = load_db();
+        let mut g = setup_clean_game(&db);
+        let p = PlayerId::P0;
+        put_permanent(&mut g, &db, p, "Frozen Marsh", false);
+        for _ in 0..5 {
+            put_permanent(&mut g, &db, p, "Forest", false);
+        }
+        g.player_mut(p).hand.push("0967".into()); // Moss Bowman, 4 + V + F
+        assert_eq!(g.playable_hand_indices(&db, p), vec![0]);
+        g.apply_action(
+            &db,
+            Action::PlaySoldier {
+                hand_index: 0,
+                target: TargetChoice::None,
+            },
+        )
+        .unwrap();
+        assert_eq!(g.permanents.iter().filter(|p| p.tapped).count(), 6);
+        assert_eq!(g.player(p).essence.total(false), 0);
+    }
+
+    #[test]
+    fn auto_tap_can_reserve_double_spell_essence_for_generic_costs() {
+        let db = load_db();
+        for land in ["Sand Dunes", "Bronze Foundry"] {
+            let mut g = setup_clean_game(&db);
+            let p = PlayerId::P0;
+            put_permanent(&mut g, &db, p, "Orb of Power", false);
+            put_permanent(&mut g, &db, p, land, false);
+            g.player_mut(p).hand.push("0055".into()); // Goblin Horde, 2 + E
+            g.apply_action(
+                &db,
+                Action::CastSpell {
+                    hand_index: 0,
+                    chosen_x: 0,
+                    mode: 0,
+                    target: TargetChoice::None,
+                },
+            )
+            .unwrap();
+            assert_eq!(g.permanents.iter().filter(|p| p.is_token).count(), 3);
+            assert_eq!(g.player(p).essence.total(true), 0);
+        }
+    }
+
+    #[test]
     fn summoning_sickness_vs_rush_and_bulwark() {
         let db = load_db();
         let mut g = setup_clean_game(&db);

@@ -12,6 +12,12 @@ use crate::card::{CardDatabase, CardType, EssenceType};
 use crate::state::*;
 use serde::{Deserialize, Serialize};
 
+/// Only a current, exhaustive action list can authorize an automatic pass.
+/// An empty list also means a LAN guest is waiting for the next snapshot.
+pub fn forced_pass(phase: Phase, actions: &[Action]) -> bool {
+    !matches!(phase, Phase::CloseDiscard | Phase::GameOver) && actions == [Action::PassPriority]
+}
+
 /// Zone identifiers used in `GameEvent::CardMoved`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Zone {
@@ -584,7 +590,6 @@ impl GameState {
             }
         }
         // Auto-pass whenever the only legal action is PassPriority
-        let legal = self.legal_actions(db);
-        legal.len() <= 1
+        forced_pass(self.phase, &self.legal_actions(db))
     }
 }

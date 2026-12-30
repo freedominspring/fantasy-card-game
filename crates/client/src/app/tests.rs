@@ -1200,3 +1200,152 @@ fn holding_a_direction_repeats_but_holding_select_never_confirms_twice() {
     );
     assert!(st(&mut app).profile.saved_decks.is_empty());
 }
+
+/// Build 5 stopped at "Rival's turn / Block" even with Auto enabled
+/// and only Pass available. Drive the real client systems for both sides.
+fn defending_app(local: PlayerId, blocker: bool) -> App {
+    let mut app = harness();
+    let enemy = local.opponent();
+    start(&mut app, enemy);
+    let attacker = put(&mut app, "0001", enemy);
+    if blocker {
+        put(&mut app, "0001", local);
+    }
+    {
+        let mut a = st(&mut app);
+        a.reduced_motion = true;
+        a.auto_pass = true;
+        a.auto_pass_cooldown = 0.;
+        let a = &mut *a;
+        let g = a.match_state.as_mut().unwrap();
+        g.phase = Phase::BattleDeclareAttackers;
+        g.player_mut(enemy).hand.clear();
+        g.player_mut(local).hand.clear();
+        g.apply_action(
+            &a.db,
+            Action::DeclareAttackers {
+                attackers: vec![attacker],
+            },
+        )
+        .unwrap();
+        assert_eq!(g.priority_player, local);
+        assert_eq!(g.phase, Phase::BattleDeclareBlockers);
+        assert_eq!(g.legal_actions(&a.db) == [Action::PassPriority], !blocker);
+    }
+    if local == PlayerId::P1 {
+        sync_guest(&mut app);
+    }
+    app
+}
+
+#[test]
+fn auto_pass_advances_an_unblockable_ai_attack_and_returns_control() {
+    let mut app = defending_app(PlayerId::P0, false);
+    app.add_systems(Update, step_fx_and_auto_pass);
+    app.update();
+    let a = st(&mut app);
+    let g = a.match_state.as_ref().unwrap();
+    assert_eq!(g.phase, Phase::SecondBuild);
+    assert_eq!(g.priority_player, PlayerId::P1);
+    assert_eq!(g.player(PlayerId::P0).life, 17);
+}
+
+#[test]
+fn auto_pass_preserves_blocks_replies_discards_and_manual_control() {
+    for local in [PlayerId::P0, PlayerId::P1] {
+        let mut app = defending_app(local, true);
+        let a = st(&mut app);
+        assert!(!should_auto_pass(
+            &a.db,
+            a.match_state.as_ref().unwrap(),
+            local,
+            true
+        ));
+        if local == PlayerId::P1 {
+            assert!(!a.lan.guest_view.as_ref().unwrap().can_auto_pass());
+        }
+        let mut app = defending_app(local, false);
+        let mut a = st(&mut app);
+        let a = &mut *a;
+        let g = a.match_state.as_mut().unwrap();
+        assert!(!should_auto_pass(&a.db, g, local, false));
+        if local == PlayerId::P1 {
+            assert!(a.lan.guest_view.as_ref().unwrap().can_auto_pass());
+        }
+        g.player_mut(local).hand = vec!["0017".into()];
+        g.player_mut(local).essence.dawn = 2;
+        assert!(g
+            .legal_actions(&a.db)
+            .iter()
+            .any(|action| matches!(action, Action::CastSpell { .. })));
+        assert!(!should_auto_pass(&a.db, g, local, true));
+        assert!(!fcg_net::PlayerView::from_state_with_actions(&a.db, g, local).can_auto_pass());
+        g.phase = Phase::CloseDiscard;
+        g.player_mut(local).hand = vec!["0001".into(); 8];
+        assert!(!should_auto_pass(&a.db, g, local, true));
+        assert!(!fcg_net::PlayerView::from_state_with_actions(&a.db, g, local).can_auto_pass());
+    }
+}
+
+#[test]
+fn ai_rejected_move_recovers_with_a_legal_pass_or_required_discard() {
+    let mut app = harness();
+    start(&mut app, PlayerId::P1);
+    let mut a = st(&mut app);
+    let a = &mut *a;
+    let game = a.match_state.as_mut().unwrap();
+    let invalid = Action::PlayLand { hand_index: 500 };
+    apply_ai_move(&a.db, game, invalid);
+    assert_eq!(game.phase, Phase::SecondBuild);
+    game.phase = Phase::CloseDiscard;
+    game.player_mut(PlayerId::P1).hand = vec!["0001".into(); 8];
+    apply_ai_move(&a.db, game, Action::PassPriority);
+    assert_eq!(game.priority_player, PlayerId::P0);
+    assert_eq!(game.player(PlayerId::P1).hand.len(), 7);
+}
+
+#[test]
+fn ai_play_continues_after_forced_defense_in_repeated_desktop_and_phone_games() {
+    use bevy::time::TimeUpdateStrategy;
+    let mut app = harness();
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(200),
+    ))
+    .init_asset::<AudioSource>()
+    .add_systems(
+        Update,
+        (step_ai_lan_and_events, step_fx_and_auto_pass).chain(),
+    );
+    for device in [DeviceFormFactor::DesktopWindow, DeviceFormFactor::Handheld] {
+        {
+            let mut a = st(&mut app);
+            a.form_factor = device;
+            a.reduced_motion = true;
+            a.audio_settings.muted = true;
+            a.ai_rng = GameRng::new(4);
+            a.start_ai_match(MatchMode::QuickAi(Difficulty::Normal), Some(Faction::Ember));
+            // Leave no playable cards in the local hand for the first turn.
+            let g = a.match_state.as_mut().unwrap();
+            g.player_mut(PlayerId::P0).hand.clear();
+            g.player_mut(PlayerId::P0).deck = vec!["0001".into(); 30];
+            assert!(a.auto_pass);
+        }
+        for _ in 0..120 {
+            app.update();
+            if st(&mut app).match_state.as_ref().unwrap().round >= 3 {
+                break;
+            }
+        }
+        let a = st(&mut app);
+        let g = a.match_state.as_ref().unwrap();
+        assert!(g.round >= 3, "{device:?} stopped in {:?}", g.phase);
+        assert!(g
+            .log
+            .iter()
+            .any(|e| e.actor == PlayerId::P1 && matches!(e.action, Action::PlayLand { .. })));
+        assert!(g
+            .log
+            .iter()
+            .any(|e| e.actor == PlayerId::P1 && matches!(e.action, Action::PlaySoldier { .. })));
+    }
+}

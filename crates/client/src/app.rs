@@ -146,6 +146,8 @@ pub fn run_headless_smoke_test() {
         let act = choose_action(&db, &state, cfg, &mut rng);
         state.apply_action(&db, act).expect("legal action");
     }
+    assert!(state.is_over(), "AI smoke match stalled");
+    check_quick_match_openings(&db);
     let stats = MatchStats::compute(
         &db,
         &state,
@@ -178,6 +180,61 @@ pub fn run_headless_smoke_test() {
         l_tv.profile,
         wav.len()
     );
+}
+
+fn duel_ai_config(difficulty: Difficulty) -> MctsConfig {
+    match difficulty {
+        Difficulty::Easy => MctsConfig::for_difficulty(Difficulty::Easy),
+        Difficulty::Normal => MctsConfig::deterministic(Difficulty::Normal, 25, 6),
+        Difficulty::Hard => MctsConfig::deterministic(Difficulty::Hard, 60, 8),
+    }
+}
+
+// The release workflow runs this on both the clean and installed Windows
+// executable. This opening previously let Normal pass with three basic lands.
+fn check_quick_match_openings(db: &CardDatabase) {
+    for difficulty in [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard] {
+        let mut rng = GameRng::new(4);
+        let mut game = GameState::new(
+            db,
+            build_starter_deck(db, Faction::Frost),
+            build_starter_deck(db, Faction::Ember),
+            rng.next_u64(),
+        )
+        .expect("smoke decks");
+        for _ in 0..8 {
+            if game.active_player == PlayerId::P1 {
+                break;
+            }
+            game.apply_action(db, Action::PassPriority)
+                .expect("opening pass");
+        }
+        assert_eq!(game.priority_player, PlayerId::P1);
+        let play = choose_action(db, &game, duel_ai_config(difficulty), &mut rng);
+        assert!(
+            matches!(play, Action::PlayLand { .. }),
+            "{difficulty:?} skipped opening land"
+        );
+        game.apply_action(db, play).expect("opening land");
+    }
+}
+
+/// Validation runs before the engine mutates the state. If a suggestion
+/// is rejected, finish this priority window with a legal move instead of
+/// silently retrying the identical position every frame.
+fn apply_ai_move(db: &CardDatabase, state: &mut GameState, play: Action) {
+    if let Err(error) = state.apply_action(db, play) {
+        warn!("AI move rejected on turn {}: {error}", state.turn_number);
+        // Discard is the only live phase in which Pass is illegal.
+        let fallback = if state.phase == fcg_core::state::Phase::CloseDiscard {
+            Action::DiscardCard { hand_index: 0 }
+        } else {
+            Action::PassPriority
+        };
+        if let Err(error) = state.apply_action(db, fallback) {
+            error!("AI cannot advance this position: {error}");
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -299,7 +356,7 @@ impl GameAppState {
             picker: None,
             picker_focus: 0,
             hovered_card: None,
-            auto_pass: false,
+            auto_pass: true,
             auto_pass_cooldown: 0.0,
             tutorial_open,
             tutorial_step: 0,
@@ -341,6 +398,9 @@ impl GameAppState {
         };
         let state = GameState::new(&self.db, d0, d1, seed).expect("valid match state");
         self.match_state = Some(state);
+        self.match_menu = None;
+        self.ai_cooldown = 0.25;
+        self.auto_pass_cooldown = 0.5;
         self.active_play_accum = 0.;
         self.profile.play_timer.current_match_secs = 0;
         self.cinema.clear();
@@ -384,6 +444,9 @@ impl GameAppState {
         self.lan.sync_host_state(&self.db, &state);
         self.match_mode = MatchMode::LanHost;
         self.match_state = Some(state);
+        self.match_menu = None;
+        self.ai_cooldown = 0.25;
+        self.auto_pass_cooldown = 0.5;
         self.active_play_accum = 0.;
         self.profile.play_timer.current_match_secs = 0;
         self.cinema.clear();
@@ -448,6 +511,9 @@ impl GameAppState {
     }
 
     fn drain_engine_events(&mut self) {
+        // Even with reduced motion, never auto-pass a response on the same
+        // frame that produced it.
+        self.auto_pass_cooldown = 0.5;
         if let Some(state) = &mut self.match_state {
             let evs = state.drain_events();
             let hits = state.player_hits.clone();
@@ -1270,7 +1336,7 @@ fn track_card_hover(
 }
 
 /// Preserve presentation time without changing legal actions or the simulation.
-fn step_fx_and_auto_pass(time: Res<Time>, mut app: ResMut<GameAppState>) {
+fn step_fx_and_auto_pass(time: Res<Time>, windows: Query<&Window>, mut app: ResMut<GameAppState>) {
     let dt = time.delta_secs();
     if !app.reduced_motion && app.cinema.busy() {
         return;
@@ -1279,10 +1345,15 @@ fn step_fx_and_auto_pass(time: Res<Time>, mut app: ResMut<GameAppState>) {
         && app.match_menu.is_none()
         && app.auto_pass
         && app.picker.is_none()
+        && !app.nav.inspecting
         && !app.tutorial_open
+        && (windows.is_empty() || windows.iter().any(|window| window.focused))
     {
         app.auto_pass_cooldown -= dt;
         if app.auto_pass_cooldown <= 0.0 {
+            // Generating all legal targets can be expensive on large boards.
+            // The timer is reset by any new move or incoming LAN view.
+            app.auto_pass_cooldown = 0.35;
             let actor = app.local_actor();
             let pass = if app.match_mode == MatchMode::LanGuest {
                 app.lan
@@ -1300,7 +1371,6 @@ fn step_fx_and_auto_pass(time: Res<Time>, mut app: ResMut<GameAppState>) {
                 if app.screen == AppScreen::Match {
                     app.profile.play_timer.idle_secs = idle;
                 }
-                app.auto_pass_cooldown = 0.35;
             }
         }
     }
@@ -1843,24 +1913,15 @@ fn step_ai_lan_and_events(
     {
         app.ai_cooldown -= dt;
         if app.ai_cooldown <= 0.0 {
-            let needs_ai = app
+            let app = &mut *app;
+            if let Some(st) = app
                 .match_state
-                .as_ref()
-                .is_some_and(|s| !s.is_over() && s.priority_player == PlayerId::P1);
-            if needs_ai {
-                let cfg = match app.difficulty {
-                    Difficulty::Easy => MctsConfig::for_difficulty(Difficulty::Easy),
-                    Difficulty::Normal => MctsConfig::deterministic(Difficulty::Normal, 25, 6),
-                    Difficulty::Hard => MctsConfig::deterministic(Difficulty::Hard, 60, 8),
-                };
-                let app_ref = &mut *app;
-                let act = {
-                    let st = app_ref.match_state.as_ref().unwrap();
-                    choose_action(&app_ref.db, st, cfg, &mut app_ref.ai_rng)
-                };
-                if let Some(st) = &mut app_ref.match_state {
-                    let _ = st.apply_action(&app_ref.db, act);
-                }
+                .as_mut()
+                .filter(|s| !s.is_over() && s.priority_player == PlayerId::P1)
+            {
+                let cfg = duel_ai_config(app.difficulty);
+                let play = choose_action(&app.db, st, cfg, &mut app.ai_rng);
+                apply_ai_move(&app.db, st, play);
                 app.drain_engine_events();
                 app.ai_cooldown = 0.25;
                 app.dirty = true;

@@ -429,18 +429,41 @@ impl GameState {
         is_spell: bool,
         generic_discount: u32,
     ) -> Option<Vec<(PermanentId, usize, EssenceType)>> {
+        self.plan_payment_excluding(
+            db,
+            player,
+            cost,
+            chosen_x,
+            is_spell.then_some(generic_discount),
+            None,
+        )
+    }
+
+    /// A permanent tapped as an activation cost cannot also tap for Essence.
+    fn plan_payment_excluding(
+        &self,
+        db: &CardDatabase,
+        player: PlayerId,
+        cost: &Cost,
+        chosen_x: u32,
+        spell_discount: Option<u32>,
+        reserved: Option<PermanentId>,
+    ) -> Option<Vec<(PermanentId, usize, EssenceType)>> {
         let mut pool = self.player(player).essence.clone();
-        let mut generic_needed = cost.generic.saturating_sub(generic_discount);
+        let is_spell = spell_discount.is_some();
+        let mut generic_needed = cost
+            .generic
+            .saturating_sub(spell_discount.unwrap_or_default());
         if cost.has_x {
             generic_needed = generic_needed.checked_add(chosen_x.max(1))?;
         }
 
         // Gather all Ready permanents that have a free tap Essence ability (0 generic cost, no break).
-        let mut sources: Vec<(PermanentId, usize, Vec<EssenceOption>)> = Vec::new();
+        let mut sources: Vec<(PermanentId, &[EssenceOption])> = Vec::new();
         for p in self
             .permanents
             .iter()
-            .filter(|p| p.controller == player && !p.tapped)
+            .filter(|p| p.controller == player && !p.tapped && Some(p.id) != reserved)
         {
             if p.card_type == CardType::Soldier
                 && p.summoning_sick
@@ -452,14 +475,28 @@ impl GameState {
                 for ab in &def.abilities.activated {
                     if ab.cost.tap && ab.cost.generic_essence == 0 && !ab.cost.break_self {
                         if let Some(Effect::AddEssence(opts)) = ab.effects.first() {
-                            // Prefer zero-damage options first
-                            sources.push((p.id, 0, opts.clone()));
+                            sources.push((p.id, opts));
                             break;
                         }
                     }
                 }
             }
         }
+
+        // Spending a double producer on a colored pip can make the rest
+        // unpayable. Never sacrifice more output than the available surplus.
+        let output = |opts: &[EssenceOption]| {
+            opts.iter()
+                .filter(|o| is_spell || !o.spell_only)
+                .map(|o| o.add.len())
+                .max()
+                .unwrap_or(0)
+        };
+        let available = pool.total(is_spell) as usize
+            + sources.iter().map(|(_, opts)| output(opts)).sum::<usize>();
+        let mut surplus = available
+            .checked_sub(generic_needed as usize)?
+            .checked_sub(cost.pips.len())?;
 
         let mut taps: Vec<(PermanentId, usize, EssenceType)> = Vec::new();
         let mut used_sources: HashSet<PermanentId> = HashSet::new();
@@ -471,8 +508,31 @@ impl GameState {
             CostPip::Hybrid(_, _) => 1,
         });
 
-        for pip in sorted_pips {
-            // Try floating pool first
+        // Resolve the least flexible requirements first. A dual land may be
+        // the only producer of the second color, even if it entered first.
+        let matching = |opt: &EssenceOption, pip: &CostPip| {
+            if opt.spell_only && !is_spell {
+                return None;
+            }
+            opt.add.iter().find_map(|ch| match *ch {
+                EssenceChoice::Fixed(et) => pip.satisfied_by(et).then_some(et),
+                EssenceChoice::AnyFaction => Some(match *pip {
+                    CostPip::Single(et) | CostPip::Hybrid(et, _) => et,
+                }),
+            })
+        };
+        if let [CostPip::Single(a), CostPip::Single(b)] = sorted_pips.as_slice() {
+            if a != b {
+                sorted_pips.sort_by_key(|pip| {
+                    sources
+                        .iter()
+                        .filter(|(_, opts)| opts.iter().any(|opt| matching(opt, pip).is_some()))
+                        .count()
+                });
+            }
+        }
+
+        for (index, &pip) in sorted_pips.iter().enumerate() {
             let paid_from_pool = match *pip {
                 CostPip::Single(et) => pool.spend_one(et),
                 CostPip::Hybrid(a, b) => pool.spend_one(a) || pool.spend_one(b),
@@ -481,49 +541,26 @@ impl GameState {
                 continue;
             }
 
-            // Otherwise find an unused Ready source that can produce a matching Essence.
-            let mut found = None;
-            for (pid, _, opts) in &sources {
-                if used_sources.contains(pid) {
-                    continue;
-                }
-                // Try painless options first, then pain options
-                for allow_pain in [false, true] {
-                    for (opt_idx, opt) in opts.iter().enumerate() {
-                        if opt.spell_only && !is_spell {
-                            continue;
-                        }
-                        if !allow_pain && opt.self_damage > 0 {
-                            continue;
-                        }
-                        for ch in &opt.add {
-                            let produced = match *ch {
-                                EssenceChoice::Fixed(et) if pip.satisfied_by(et) => Some(et),
-                                EssenceChoice::AnyFaction => Some(match *pip {
-                                    CostPip::Single(et) => et,
-                                    CostPip::Hybrid(a, _) => a,
-                                }),
-                                _ => None,
-                            };
-                            if let Some(et) = produced {
-                                found = Some((*pid, opt_idx, et, opt.clone()));
-                                break;
-                            }
-                        }
-                        if found.is_some() {
-                            break;
-                        }
-                    }
-                    if found.is_some() {
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-
-            let (pid, opt_idx, chosen_et, opt) = found?;
+            // Compare all ready sources, not just the options of the first
+            // land. Avoid damage and reserve flexible or double producers.
+            let (pid, opt_idx, chosen_et, opt, _, lost) = sources
+                .iter()
+                .filter(|(pid, _)| !used_sources.contains(pid))
+                .flat_map(|&(pid, opts)| {
+                    let capacity = output(opts);
+                    opts.iter().enumerate().filter_map(move |(i, opt)| {
+                        let et = matching(opt, pip)?;
+                        let lost = capacity - opt.add.len();
+                        (lost <= surplus).then_some((pid, i, et, opt, opts, lost))
+                    })
+                })
+                .min_by_key(|(_, _, _, opt, opts, lost)| {
+                    let needed_later = sorted_pips[index + 1..]
+                        .iter()
+                        .any(|later| opts.iter().any(|o| matching(o, later).is_some()));
+                    (opt.self_damage, needed_later, *lost, opts.len())
+                })?;
+            surplus -= lost;
             used_sources.insert(pid);
             taps.push((pid, opt_idx, chosen_et));
             // Add any extra Essence from this tap (minus the 1 we just spent on the pip)
@@ -567,11 +604,11 @@ impl GameState {
         // 3. Auto-tap remaining sources for remaining generic cost (painless first).
         if generic_needed > 0 {
             for allow_pain in [false, true] {
-                for (pid, _, opts) in &sources {
+                for &(pid, opts) in &sources {
                     if generic_needed == 0 {
                         break;
                     }
-                    if used_sources.contains(pid) {
+                    if used_sources.contains(&pid) {
                         continue;
                     }
                     // Pick the best usable option (prefer spell_only 2-essence on spells, else painless)
@@ -588,12 +625,12 @@ impl GameState {
                         }
                     }
                     if let Some((opt_idx, opt)) = best {
-                        used_sources.insert(*pid);
+                        used_sources.insert(pid);
                         let chosen = match opt.add.first().copied() {
                             Some(EssenceChoice::Fixed(et)) => et,
                             _ => EssenceType::Neutral,
                         };
-                        taps.push((*pid, opt_idx, chosen));
+                        taps.push((pid, opt_idx, chosen));
                         for ch in &opt.add {
                             let et = match *ch {
                                 EssenceChoice::Fixed(e) => e,
@@ -1058,7 +1095,17 @@ impl GameState {
                         pips: vec![],
                         has_x: false,
                     };
-                    if self.plan_payment(db, actor, &cost, 0, false, 0).is_none() {
+                    if self
+                        .plan_payment_excluding(
+                            db,
+                            actor,
+                            &cost,
+                            0,
+                            None,
+                            ab.cost.tap.then_some(*permanent_id),
+                        )
+                        .is_none()
+                    {
                         return Err(RuleViolation::InsufficientEssence);
                     }
                 }
@@ -1614,7 +1661,16 @@ impl GameState {
                         pips: vec![],
                         has_x: false,
                     };
-                    let taps = self.plan_payment(db, actor, &c, 0, false, 0).unwrap();
+                    let taps = self
+                        .plan_payment_excluding(
+                            db,
+                            actor,
+                            &c,
+                            0,
+                            None,
+                            cost.tap.then_some(permanent_id),
+                        )
+                        .unwrap();
                     self.execute_payment(db, actor, &c, 0, false, 0, taps);
                 }
                 if cost.tap {

@@ -1882,7 +1882,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fcg-ai"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "fcg-core",
  "serde",
@@ -1890,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "fcg-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "fcg-ai",
  "fcg-core",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "fcg-client"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bevy",
  "chrono",
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "fcg-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1925,7 +1925,7 @@ dependencies = [
 
 [[package]]
 name = "fcg-net"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "fcg-core",
  "fcg-progression",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "fcg-progression"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "fcg-core",
  "serde",
