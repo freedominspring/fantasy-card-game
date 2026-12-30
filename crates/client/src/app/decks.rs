@@ -6,11 +6,18 @@ use bevy::input::keyboard::Key;
 use fcg_core::card::{CardDef, Keyword, Rarity};
 use fcg_core::deck::DECK_SIZE;
 
+mod view;
+
 #[derive(Clone, Debug)]
 pub(super) enum DeckAction {
     Show(DeckPanel),
     Confirm(DeckPrompt),
     Copy,
+    Create,
+    Empty,
+    ToggleFilters,
+    Swap(String),
+    Replace(String),
     ToggleLock(String),
     LockCurrent,
     ClearLocks,
@@ -25,9 +32,133 @@ pub(super) enum DeckAction {
     ResetFilters,
 }
 
+pub(super) fn preferred(app: &GameAppState, action: &UiAction) -> bool {
+    use DeckAction as D;
+    match app.collection_ui.panel {
+        DeckPanel::Collection => matches!(action, UiAction::Deck(D::Show(DeckPanel::New))),
+        DeckPanel::Build => matches!(action, UiAction::Deck(D::Confirm(DeckPrompt::Fill))),
+        DeckPanel::New => matches!(action, UiAction::Deck(D::Create)),
+        DeckPanel::Swap => matches!(action, UiAction::Deck(D::Replace(_))),
+        DeckPanel::Saved => matches!(action, UiAction::Deck(D::Confirm(DeckPrompt::Load(_)))),
+        DeckPanel::Rename(_) | DeckPanel::Search => matches!(action, UiAction::Deck(D::ApplyName)),
+    }
+}
+
+pub(super) fn focus_card(app: &mut GameAppState, action: &UiAction) {
+    if app.screen != AppScreen::CollectionDeckBuilder
+        || app.collection_ui.panel != DeckPanel::Collection
+    {
+        return;
+    }
+    if let UiAction::SelectCard(id) = action {
+        if app.collection_ui.selected_card_id != *id {
+            app.collection_ui.selected_card_id.clone_from(id);
+            app.collection_ui.status_message.clear();
+            app.dirty = true;
+        }
+    }
+}
+
+/// Unavailable actions still explain the specific ownership or copy limit
+/// when activated. The tile, detail button and gamepad legend agree on it.
+fn add_action(app: &GameAppState, id: &str) -> (&'static str, UiAction, bool) {
+    let full = app.profile.active_deck.len() >= DECK_SIZE;
+    let action = if full {
+        UiAction::Deck(DeckAction::Swap(id.to_owned()))
+    } else {
+        UiAction::AddCardToDeck(id.to_owned())
+    };
+    if app.profile.check_incoming(&app.db, id).is_err() {
+        let owned = app.profile.collection.owned_count(id);
+        return (
+            if owned == 0 { "Unowned" } else { "At limit" },
+            action,
+            false,
+        );
+    }
+    (if full { "Swap" } else { "Add" }, action, true)
+}
+
+/// The same mapping drives shortcut dispatch and the live controller legend.
+fn binding(
+    app: &GameAppState,
+    input: SemanticUiAction,
+    focused: Option<&UiAction>,
+) -> Option<(&'static str, UiAction)> {
+    use DeckAction as D;
+    use DeckPanel as P;
+    use SemanticUiAction as S;
+    use UiAction as U;
+    if app.screen != AppScreen::CollectionDeckBuilder || app.nav.inspecting || app.tutorial_open {
+        return None;
+    }
+    Some(match (app.collection_ui.panel, input) {
+        (P::Collection, S::CycleZonePrev) => ("Prev page", U::CollectionPage(-1)),
+        (P::Collection, S::CycleZoneNext) => ("Next page", U::CollectionPage(1)),
+        (P::Collection, S::ToggleFullControl) => (
+            if app.collection_ui.deck_only {
+                "Collection"
+            } else {
+                "My deck"
+            },
+            U::ToggleDeckOnly,
+        ),
+        (P::Collection, S::Select | S::Confirm) => {
+            let U::SelectCard(id) = focused? else {
+                return None;
+            };
+            let (title, action, _) = add_action(app, id);
+            (title, action)
+        }
+        (P::Collection, S::PassPriority) => {
+            let id = navigation::card_for(app, focused?)?;
+            if app.profile.deck_count(&id) == 0 {
+                return None;
+            }
+            ("Remove", U::RemoveCardFromDeck(id))
+        }
+        (P::Collection | P::Saved | P::Build, S::OpenMenu) => ("Save copy", U::Deck(D::Copy)),
+        (P::Build, S::PassPriority) => (
+            if app.collection_ui.confirmation == Some(DeckPrompt::Fill) {
+                "Confirm"
+            } else {
+                "Fill"
+            },
+            U::Deck(D::Confirm(DeckPrompt::Fill)),
+        ),
+        (P::New, S::PassPriority) => ("Build", U::Deck(D::Create)),
+        (P::Rename(_) | P::Search, S::PassPriority) => ("Erase", U::Deck(D::Erase)),
+        (P::Search, S::OpenMenu) => ("Search", U::Deck(D::ApplyName)),
+        (P::Rename(_), S::OpenMenu) => ("Save", U::Deck(D::ApplyName)),
+        _ => return None,
+    })
+}
+
+pub(super) fn shortcut_label(
+    app: &GameAppState,
+    input: SemanticUiAction,
+    focused: Option<&UiAction>,
+) -> Option<&'static str> {
+    binding(app, input, focused).map(|(title, _)| title)
+}
+
+pub(super) fn shortcut(
+    app: &GameAppState,
+    input: SemanticUiAction,
+    focused: Option<&UiAction>,
+) -> Option<UiAction> {
+    if app.input_router.mode != InputMode::Gamepad {
+        return None;
+    }
+    binding(app, input, focused).map(|(_, action)| action)
+}
+
 pub(super) fn editing_name(app: &GameAppState) -> bool {
     app.screen == AppScreen::CollectionDeckBuilder
-        && matches!(app.collection_ui.panel, DeckPanel::Rename(_))
+        && matches!(
+            app.collection_ui.panel,
+            DeckPanel::Rename(_) | DeckPanel::Search
+        )
         && !app.tutorial_open
 }
 
@@ -69,8 +200,8 @@ pub(super) fn handle(app: &mut GameAppState, action: DeckAction) {
     }
     if old != app.collection_ui.panel {
         app.nav.key = None;
-        app.nav.follow = true;
         navigation::scroll_by(app, -f32::MAX);
+        app.nav.follow = true;
     }
 }
 
@@ -83,6 +214,12 @@ fn apply(app: &mut GameAppState, action: DeckAction) -> Result<(), String> {
     ui.status_message.clear();
     match action {
         D::Show(panel) => {
+            if panel == DeckPanel::New {
+                ui.auto_factions.clear();
+                ui.targets = DEFAULT_DECK_TARGETS;
+            } else if panel == DeckPanel::Search {
+                ui.deck_name.clone_from(&ui.query);
+            }
             if let DeckPanel::Rename(i) = panel {
                 ui.deck_name = profile
                     .saved_decks
@@ -92,6 +229,52 @@ fn apply(app: &mut GameAppState, action: DeckAction) -> Result<(), String> {
                     .clone();
             }
             ui.panel = panel;
+        }
+        D::ToggleFilters => ui.show_filters = !ui.show_filters,
+        D::Swap(id) => {
+            profile.check_incoming(&app.db, &id)?;
+            ui.swap_in = id;
+            ui.panel = DeckPanel::Swap;
+        }
+        D::Replace(old) => {
+            if ui.panel != DeckPanel::Swap {
+                return Err("Choose a new card first.".into());
+            }
+            profile.swap_deck_card(&app.db, &old, &ui.swap_in)?;
+            if profile.deck_count(&old) == 0 {
+                ui.locked_ids.remove(&old);
+            }
+            ui.status_message = format!(
+                "Swapped {} for {}.",
+                app.db.get(&old).map_or(old.as_str(), |c| c.name.as_str()),
+                app.db
+                    .get(&ui.swap_in)
+                    .map_or(ui.swap_in.as_str(), |c| c.name.as_str())
+            );
+            ui.selected_card_id = std::mem::take(&mut ui.swap_in);
+            ui.panel = DeckPanel::Collection;
+        }
+        D::Create | D::Empty => {
+            let cards = if matches!(action, D::Create) {
+                profile.preview_fill(&app.db, &ui.auto_factions, &HashSet::new(), ui.targets)?
+            } else {
+                Vec::new()
+            };
+            let name = profile.create_deck(&app.db, cards)?;
+            ui.reset_filters();
+            ui.show_filters = false;
+            ui.locked_ids.clear();
+            ui.panel = DeckPanel::Collection;
+            ui.deck_only = name.is_some();
+            ui.owned_only = name.is_none();
+            ui.status_message = if let Some(saved) = name {
+                format!("{saved} is ready. Rename it in Saved decks.")
+            } else {
+                if ui.auto_factions.len() == 1 {
+                    ui.filter_faction = ui.auto_factions.first().copied();
+                }
+                "Choose cards from your collection. Your edits save automatically.".into()
+            };
         }
         D::Copy => {
             profile.save_deck_copy("")?;
@@ -161,7 +344,17 @@ fn apply(app: &mut GameAppState, action: DeckAction) -> Result<(), String> {
         }
         D::Adjust(index, delta) => {
             if let Some(count) = ui.targets.get_mut(index) {
-                *count = count.saturating_add_signed(delta).min(DECK_SIZE);
+                // Keep the total playable. Trade one slot with Soldiers, or
+                // with Lands when editing the Soldier count.
+                let before = *count;
+                let next = before.saturating_add_signed(delta).min(DECK_SIZE);
+                let other = [1, 0, 2, 3]
+                    .into_iter()
+                    .find(|&i| i != index && (next < before || ui.targets[i] >= next - before));
+                if let Some(i) = other {
+                    ui.targets[i] = ui.targets[i] + before - next;
+                    ui.targets[index] = next;
+                }
             }
         }
         D::Reset => {
@@ -178,6 +371,10 @@ fn apply(app: &mut GameAppState, action: DeckAction) -> Result<(), String> {
                 profile.rename_saved_deck(i, &ui.deck_name)?;
                 ui.panel = DeckPanel::Saved;
                 ui.status_message = "Saved the new name.".into();
+            } else if ui.panel == DeckPanel::Search {
+                ui.query = ui.deck_name.trim().to_owned();
+                ui.panel = DeckPanel::Collection;
+                ui.page = 0;
             }
         }
         D::CycleFilter(i) => {
@@ -196,6 +393,7 @@ impl CollectionScreenState {
     fn reset_filters(&mut self) {
         self.page = 0;
         self.filters = [0; 5];
+        self.query.clear();
         self.owned_only = false;
         self.filter_faction = None;
     }
@@ -239,618 +437,13 @@ fn matches_filters(card: &CardDef, filters: [usize; 5]) -> bool {
         && (theme == 0 || card.tags.iter().any(|tag| tag == THEMES[theme - 1]))
 }
 
-fn row(parent: &mut ChildBuilder, f: impl FnOnce(&mut ChildBuilder)) {
-    parent
-        .spawn(Node {
-            align_items: AlignItems::Center,
-            flex_wrap: FlexWrap::Wrap,
-            flex_shrink: 0.,
-            ..default()
-        })
-        .with_children(f);
-}
-
-fn label(parent: &mut ChildBuilder, value: impl Into<String>) {
-    parent.spawn((
-        Text::new(value.into()),
-        TextFont {
-            font_size: 16.,
-            ..default()
-        },
-        TextColor(Color::srgb(0.91, 0.93, 0.97)),
-    ));
-}
-
-fn button(parent: &mut ChildBuilder, title: &str, action: DeckAction, active: bool) {
-    let bg = match action {
-        DeckAction::Confirm(DeckPrompt::Delete(_)) => Color::srgb(0.52, 0.18, 0.19),
-        DeckAction::Confirm(_) | DeckAction::Copy | DeckAction::ApplyName => {
-            Color::srgb(0.15, 0.40, 0.28)
-        }
-        _ => Color::srgb(0.19, 0.30, 0.45),
-    };
-    spawn_btn(parent, title, UiAction::Deck(action), bg, active);
-}
-
-fn confirmation(
-    parent: &mut ChildBuilder,
-    ui: &CollectionScreenState,
-    title: &str,
-    prompt: DeckPrompt,
-) {
-    let confirm = ui.confirmation == Some(prompt);
-    let name = if confirm {
-        match prompt {
-            DeckPrompt::Delete(_) => "Confirm delete",
-            DeckPrompt::Fill => "Confirm auto-fill",
-            _ => "Confirm replacement",
-        }
-    } else {
-        title
-    };
-    button(parent, name, DeckAction::Confirm(prompt), confirm);
-}
-
-fn build_saved(col: &mut ChildBuilder, app: &GameAppState) {
-    let ui = &app.collection_ui;
-    label(col, "Starter decks");
-    row(col, |r| {
-        for i in 0..app.profile.starter_decks.len() {
-            confirmation(
-                r,
-                ui,
-                &format!("Load starter {}", i + 1),
-                DeckPrompt::Starter(i),
-            );
-        }
-    });
-    label(col, "Saved copies");
-    if app.profile.saved_decks.is_empty() {
-        label(
-            col,
-            "Choose Save a copy to keep your current list here. You can save unfinished decks.",
-        );
-    }
-    for (i, saved) in app.profile.saved_decks.iter().enumerate() {
-        row(col, |r| {
-            label(
-                r,
-                format!("{}   |   {} / 40 cards", saved.name, saved.cards.len()),
-            );
-            confirmation(r, ui, "Load", DeckPrompt::Load(i));
-            button(r, "Rename", DeckAction::Show(DeckPanel::Rename(i)), false);
-            confirmation(r, ui, "Delete", DeckPrompt::Delete(i));
-        });
-    }
-}
-
-fn build_name(col: &mut ChildBuilder, ui: &CollectionScreenState) {
-    label(col, format!("Deck name    {}_", ui.deck_name));
-    label(col, "Type on a keyboard or choose letters below.");
-    row(col, |r| {
-        button(r, "Save name", DeckAction::ApplyName, false);
-        button(r, "Cancel", DeckAction::Show(DeckPanel::Saved), false);
-        button(r, "Clear", DeckAction::Clear, false);
-        button(r, "Backspace", DeckAction::Erase, false);
-        button(r, "Space", DeckAction::Character(' '), false);
-    });
-    for keys in ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM-"] {
-        row(col, |r| {
-            for ch in keys.chars() {
-                button(r, &ch.to_string(), DeckAction::Character(ch), false);
-            }
-        });
-    }
-}
-
-fn build_fill(col: &mut ChildBuilder, app: &GameAppState) {
-    let ui = &app.collection_ui;
-    let locked = app
-        .profile
-        .active_deck
-        .iter()
-        .filter(|id| ui.locked_ids.contains(*id))
-        .count();
-    label(
-        col,
-        format!(
-            "Keeping {locked} locked cards. Lock a card in the active deck to keep all its copies."
-        ),
-    );
-    row(col, |r| {
-        button(r, "Keep current cards", DeckAction::LockCurrent, false);
-        button(r, "Unlock all", DeckAction::ClearLocks, false);
-        button(r, "Reset preferences", DeckAction::Reset, false);
-    });
-    label(
-        col,
-        "Choose one or two factions. Leave all unselected to use the best fit for your collection.",
-    );
-    row(col, |r| {
-        for faction in Faction::FIVE {
-            spawn_btn(
-                r,
-                &format!("{faction:?}"),
-                UiAction::Deck(DeckAction::ChooseFaction(faction)),
-                faction_color(Some(faction)),
-                ui.auto_factions.contains(&faction),
-            );
-        }
-    });
-    let total = ui.targets.iter().sum::<usize>();
-    label(col,format!("Preferred mix    {total} / 40 cards. Missing card types may be replaced by other owned cards."));
-    row(col, |r| {
-        for (index, title) in ["Lands", "Soldiers", "Spells", "Relics"].iter().enumerate() {
-            row(r, |controls| {
-                button(controls, "-", DeckAction::Adjust(index, -1), false);
-                label(controls, format!("{title}  {}", ui.targets[index]));
-                button(controls, "+", DeckAction::Adjust(index, 1), false);
-            });
-        }
-    });
-    row(col, |r| confirmation(r, ui, "Fill deck", DeckPrompt::Fill));
-}
-
-fn filters(col: &mut ChildBuilder, ui: &CollectionScreenState) {
-    let [kind, rarity, cost, keyword, theme] = ui.filters;
-    let labels = [
-        if kind == 0 {
-            "Any type".into()
-        } else {
-            format!("{:?}", TYPES[kind - 1])
-        },
-        if rarity == 0 {
-            "Any rarity".into()
-        } else {
-            format!("{:?}", RARITIES[rarity - 1])
-        },
-        match cost {
-            0 => "Any cost".into(),
-            7 => "Cost 7+".into(),
-            _ => format!("Cost {cost}"),
-        },
-        if keyword == 0 {
-            "Any keyword".into()
-        } else {
-            format!("{:?}", KEYWORDS[keyword - 1])
-        },
-        if theme == 0 {
-            "Any theme".to_owned()
-        } else {
-            THEMES[theme - 1].to_owned()
-        },
-    ];
-    row(col, |r| {
-        for (i, title) in labels.iter().enumerate() {
-            button(r, title, DeckAction::CycleFilter(i), ui.filters[i] > 0);
-        }
-        button(r, "Clear filters", DeckAction::ResetFilters, false);
-    })
-}
-
-pub(super) fn deck_controls(col: &mut ChildBuilder, app: &GameAppState) {
-    let mut curve = [0; 7];
-    let mut kinds = std::collections::BTreeMap::new();
-    for card in app
-        .profile
-        .active_deck
-        .iter()
-        .filter_map(|id| app.db.get(id))
-    {
-        *kinds.entry(card.card_type).or_insert(0) += 1;
-        if card.card_type != CardType::Land {
-            curve[card.cost.total(1).clamp(1, 7) as usize - 1] += 1;
-        }
-    }
-    let count = |ty| kinds.get(&ty).copied().unwrap_or(0);
-    col.spawn((
-        Text::new(format!(
-            "Lands {}   Soldiers {}   Spells {}   Relics {}    |    Cost 1 to 7+   {}",
-            count(CardType::Land),
-            count(CardType::Soldier),
-            count(CardType::Spell),
-            count(CardType::Relic),
-            curve.map(|n| n.to_string()).join(" / ")
-        )),
-        TextFont {
-            font_size: 16.,
-            ..default()
-        },
-    ));
-
-    let ui = &app.collection_ui;
-    if !ui.status_message.is_empty() {
-        col.spawn((
-            Text::new(&ui.status_message),
-            TextFont {
-                font_size: 16.,
-                ..default()
-            },
-            TextColor(Color::srgb(0.97, 0.82, 0.54)),
-        ));
-    }
-    if matches!(ui.panel, DeckPanel::Rename(_)) {
-        return;
-    }
-    row(col, |r| {
-        let browse = ui.panel == DeckPanel::Collection;
-        if browse {
-            spawn_btn(
-                r,
-                if ui.deck_only {
-                    "Show collection"
-                } else {
-                    "Show active deck"
-                },
-                UiAction::ToggleDeckOnly,
-                Color::srgb(0.19, 0.30, 0.45),
-                ui.deck_only,
-            );
-        } else {
-            button(
-                r,
-                "Back to cards",
-                DeckAction::Show(DeckPanel::Collection),
-                false,
-            );
-        }
-        button(
-            r,
-            "Auto-fill",
-            DeckAction::Show(DeckPanel::Build),
-            ui.panel == DeckPanel::Build,
-        );
-        button(
-            r,
-            "Saved decks",
-            DeckAction::Show(DeckPanel::Saved),
-            ui.panel == DeckPanel::Saved,
-        );
-        button(r, "Save a copy", DeckAction::Copy, false);
-        spawn_btn(
-            r,
-            "Test vs AI",
-            UiAction::StartMatch(Difficulty::Easy),
-            Color::srgb(0.27, 0.26, 0.43),
-            false,
-        );
-        if browse {
-            spawn_btn(
-                r,
-                "Main menu",
-                UiAction::BackToMenu,
-                Color::srgb(0.22, 0.24, 0.31),
-                false,
-            );
-        }
-    });
-}
-
 pub(super) fn build_collection_ui(
     root: &mut ChildBuilder,
     app: &mut GameAppState,
     asset_server: &AssetServer,
     images: &Assets<Image>,
 ) {
-    let deck_ok = app.profile.deck_status(&app.db);
-    let deck_banner = match &deck_ok {
-        Ok(()) => format!(
-            "Active Deck: {} cards [LEGAL]",
-            app.profile.active_deck.len()
-        ),
-        Err(e) => format!(
-            "Active Deck: {} cards [{}]",
-            app.profile.active_deck.len(),
-            e
-        ),
-    };
-
-    let mut owned_counts = HashMap::new();
-    for inst in &app.profile.collection.owned {
-        *owned_counts.entry(inst.card_id.clone()).or_insert(0usize) += 1;
-    }
-    // Filter cards
-    let filter_f = app.collection_ui.filter_faction;
-    let owned_only = app.collection_ui.owned_only;
-    let mut matching_ids: Vec<String> = app
-        .db
-        .all()
-        .iter()
-        .filter(|c| {
-            let f_ok = filter_f.is_none_or(|f| c.factions.contains(&f));
-            let o_ok = !owned_only || c.supply_cap.is_none() || owned_counts.contains_key(&c.id);
-            f_ok && o_ok
-                && matches_filters(c, app.collection_ui.filters)
-                && (!app.collection_ui.deck_only || app.profile.deck_count(&c.id) > 0)
-        })
-        .map(|c| c.id.clone())
-        .collect();
-    matching_ids.sort();
-
-    let per_page = if app.ui_bounds().width() < 676.0 {
-        6usize
-    } else {
-        12usize
-    };
-    let max_page = matching_ids.len().saturating_sub(1) / per_page;
-    if app.collection_ui.page > max_page {
-        app.collection_ui.page = max_page;
-    }
-    let start = app.collection_ui.page * per_page;
-    let page_ids: Vec<String> = matching_ids
-        .iter()
-        .skip(start)
-        .take(per_page)
-        .cloned()
-        .collect();
-    if !page_ids.contains(&app.collection_ui.selected_card_id) {
-        app.collection_ui.selected_card_id = page_ids.first().cloned().unwrap_or_default();
-    }
-    let selected_id = app.collection_ui.selected_card_id.clone();
-
-    // Preload card art handles
-    let mut art_map: HashMap<String, Handle<Image>> = HashMap::new();
-    if app.collection_ui.panel == DeckPanel::Collection {
-        for id in &page_ids {
-            if let Some(h) = try_load_card_art(app, asset_server, images, id) {
-                art_map.insert(id.clone(), h);
-            }
-        }
-    }
-
-    root.spawn(Node {
-        flex_shrink: 0.,
-        width: Val::Percent(100.),
-        flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(6.0),
-        ..default()
-    })
-    .with_children(|col| {
-        col.spawn((
-            Text::new(format!(
-                "COLLECTION & DECK BUILDER  |  {}  |  Page {}/{}",
-                deck_banner,
-                app.collection_ui.page + 1,
-                max_page + 1
-            )),
-            TextFont {
-                font_size: 18.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.96, 0.86, 0.52)),
-        ));
-
-        deck_controls(col, app);
-        match app.collection_ui.panel {
-            DeckPanel::Saved => return build_saved(col, app),
-            DeckPanel::Build => return build_fill(col, app),
-            DeckPanel::Rename(_) => return build_name(col, &app.collection_ui),
-            DeckPanel::Collection => {}
-        }
-        filters(col, &app.collection_ui);
-        if matching_ids.is_empty() {
-            label(col, "No cards match these filters.");
-        }
-        // Filter bar
-        col.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            ..default()
-        })
-        .with_children(|row| {
-            spawn_btn(
-                row,
-                "All",
-                UiAction::FilterFaction(None),
-                Color::srgb(0.28, 0.30, 0.38),
-                filter_f.is_none(),
-            );
-            for f in [
-                Faction::Verdant,
-                Faction::Frost,
-                Faction::Shadow,
-                Faction::Ember,
-                Faction::Dawn,
-                Faction::Colorless,
-            ] {
-                spawn_btn(
-                    row,
-                    &format!("{:?}", f),
-                    UiAction::FilterFaction(Some(f)),
-                    faction_color(Some(f)),
-                    filter_f == Some(f),
-                );
-            }
-            spawn_btn(
-                row,
-                if owned_only {
-                    "Owned: YES"
-                } else {
-                    "Owned: ALL"
-                },
-                UiAction::ToggleOwnedOnly,
-                Color::srgb(0.32, 0.36, 0.44),
-                owned_only,
-            );
-            spawn_btn(
-                row,
-                "< Prev",
-                UiAction::CollectionPage(-1),
-                Color::srgb(0.24, 0.26, 0.32),
-                false,
-            );
-            spawn_btn(
-                row,
-                "Next >",
-                UiAction::CollectionPage(1),
-                Color::srgb(0.24, 0.26, 0.32),
-                false,
-            );
-        });
-
-        // Selected card inspector + Add/Remove Deck controls
-        if let Some(card) = app.db.get(&selected_id) {
-            let supply = app.profile.format_supply_badge(card);
-            col.spawn(Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(10.0),
-                padding: UiRect::all(Val::Px(8.0)),
-                ..default()
-            })
-            .with_children(|insp| {
-                insp.spawn((
-                    Text::new(format!(
-                        "Selected: #{} {} ({:?}, Cost {}) | {}{}",
-                        card.id,
-                        card.name,
-                        card.card_type,
-                        card.cost.total(0),
-                        supply,
-                        if card.rules_text.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" | {}", card.rules_text)
-                        }
-                    )),
-                    TextFont {
-                        font_size: 13.0,
-                        ..default()
-                    },
-                    TextColor(Color::WHITE),
-                ));
-                spawn_btn(
-                    insp,
-                    "Inspect",
-                    UiAction::InspectCard(selected_id.clone()),
-                    Color::srgb(0.19, 0.30, 0.45),
-                    false,
-                );
-                if app.profile.deck_count(&selected_id) > 0 {
-                    let locked = app.collection_ui.locked_ids.contains(&selected_id);
-                    button(
-                        insp,
-                        if locked {
-                            "Unlock copies"
-                        } else {
-                            "Lock copies"
-                        },
-                        DeckAction::ToggleLock(selected_id.clone()),
-                        locked,
-                    );
-                }
-                spawn_btn(
-                    insp,
-                    "+ Add to Deck",
-                    UiAction::AddCardToDeck(selected_id.clone()),
-                    Color::srgb(0.20, 0.48, 0.28),
-                    false,
-                );
-                spawn_btn(
-                    insp,
-                    "- Remove",
-                    UiAction::RemoveCardFromDeck(selected_id.clone()),
-                    Color::srgb(0.50, 0.22, 0.22),
-                    false,
-                );
-            });
-        }
-        // Use even rows of cards with the same gutters as the surrounding controls.
-        let available = app.ui_bounds().width();
-        let columns = if available >= 1020. {
-            6.
-        } else if available >= 660. {
-            4.
-        } else {
-            2.
-        };
-        let tile_width = (available / columns).floor() - 6.;
-        let art_width = (tile_width - 20.).clamp(60., 100.);
-        col.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            ..default()
-        })
-        .with_children(|grid| {
-            for id in &page_ids {
-                if let Some(card) = app.db.get(id) {
-                    let owned = if card.supply_cap.is_none() {
-                        "Unlimited".to_string()
-                    } else {
-                        owned_counts
-                            .get(id)
-                            .copied()
-                            .unwrap_or_default()
-                            .to_string()
-                    };
-                    let in_deck = app.profile.deck_count(id);
-                    let supply = app.profile.format_supply_badge(card);
-                    let is_sel = *id == selected_id;
-                    let bg = faction_color(card.factions.first().copied());
-
-                    grid.spawn((
-                        Button,
-                        UiAction::SelectCard(id.clone()),
-                        Node {
-                            width: Val::Px(tile_width),
-                            padding: UiRect::all(Val::Px(6.0)),
-                            margin: UiRect::all(Val::Px(3.0)),
-                            border: UiRect::all(Val::Px(if is_sel { 3.0 } else { 1.0 })),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(3.0),
-                            ..default()
-                        },
-                        BackgroundColor(bg),
-                        BorderColor(if is_sel {
-                            Color::srgb(1.0, 0.85, 0.35)
-                        } else {
-                            Color::srgb(0.55, 0.58, 0.65)
-                        }),
-                    ))
-                    .with_children(|tile| {
-                        // Keep hit targets still while a new page's WebP files decode.
-                        let slot = Node {
-                            align_self: AlignSelf::Center,
-                            width: Val::Px(art_width),
-                            height: Val::Px(art_width * 1.4),
-                            ..default()
-                        };
-                        if let Some(h) = art_map.get(id) {
-                            tile.spawn((ImageNode::new(h.clone()), slot));
-                        } else if app.art_handles.contains_key(id) {
-                            tile.spawn((slot, BackgroundColor(Color::srgba(0., 0., 0., 0.24))));
-                        }
-                        tile.spawn((
-                            Text::new(format!(
-                                "{}#{} {}",
-                                if app.collection_ui.locked_ids.contains(id) {
-                                    "[Locked] "
-                                } else {
-                                    ""
-                                },
-                                card.id,
-                                card.name
-                            )),
-                            TextFont {
-                                font_size: 13.0,
-                                ..default()
-                            },
-                            TextColor(Color::WHITE),
-                        ));
-                        tile.spawn((
-                            Text::new(format!("{} | Owned: {} | Deck: {}", supply, owned, in_deck)),
-                            TextFont {
-                                font_size: 11.0,
-                                ..default()
-                            },
-                            TextColor(Color::srgb(0.95, 0.92, 0.72)),
-                        ));
-                    });
-                }
-            }
-        });
-    });
+    view::build(root, app, asset_server, images);
 }
 
 #[cfg(test)]
@@ -863,6 +456,84 @@ mod tests {
         state.tutorial_open = false;
         state.screen = AppScreen::CollectionDeckBuilder;
         state
+    }
+
+    #[test]
+    fn remove_shortcut_and_hint_require_focus_on_a_card_in_the_deck() {
+        let mut app = fixture();
+        app.input_router.mode = InputMode::Gamepad;
+        let id = app.profile.active_deck[0].clone();
+        app.collection_ui.selected_card_id.clone_from(&id);
+        let input = SemanticUiAction::PassPriority;
+        for action in [
+            UiAction::Deck(DeckAction::Show(DeckPanel::New)),
+            UiAction::Deck(DeckAction::ToggleFilters),
+        ] {
+            assert!(shortcut_label(&app, input, Some(&action)).is_none());
+            assert!(shortcut(&app, input, Some(&action)).is_none());
+        }
+        let card = UiAction::SelectCard(id);
+        assert_eq!(shortcut_label(&app, input, Some(&card)), Some("Remove"));
+        app.profile.active_deck.clear();
+        assert!(shortcut_label(&app, input, Some(&card)).is_none());
+        assert!(shortcut(&app, input, Some(&card)).is_none());
+    }
+
+    #[test]
+    fn controller_creates_edits_and_saves_without_keyboard_or_pointer() {
+        use super::super::tests::{focus, harness, pad, st};
+        use bevy::prelude::GamepadButton as B;
+        let mut app = harness();
+        pad(&mut app, B::West);
+        assert_eq!(st(&mut app).screen, AppScreen::CollectionDeckBuilder);
+        pad(&mut app, B::South);
+        assert_eq!(st(&mut app).collection_ui.panel, DeckPanel::New);
+        pad(&mut app, B::West);
+        let snapshot = st(&mut app).profile.active_deck.clone();
+        assert_eq!(snapshot.len(), DECK_SIZE);
+        assert_eq!(st(&mut app).profile.saved_decks[0].cards, snapshot);
+        let id = st(&mut app).collection_ui.selected_card_id.clone();
+        focus(&mut app, UiAction::SelectCard(id.clone()), true);
+        pad(&mut app, B::North);
+        assert!(st(&mut app).nav.inspecting);
+        pad(&mut app, B::East);
+        pad(&mut app, B::West);
+        assert_eq!(st(&mut app).profile.active_deck.len(), DECK_SIZE - 1);
+        pad(&mut app, B::Select);
+        assert!(!st(&mut app).collection_ui.deck_only);
+        pad(&mut app, B::RightTrigger);
+        assert_eq!(st(&mut app).collection_ui.page, 1);
+        pad(&mut app, B::LeftTrigger);
+        assert_eq!(st(&mut app).collection_ui.page, 0);
+        focus(&mut app, UiAction::SelectCard(id), true);
+        pad(&mut app, B::South);
+        assert_eq!(st(&mut app).profile.active_deck.len(), DECK_SIZE);
+        pad(&mut app, B::Start);
+        assert_eq!(st(&mut app).collection_ui.panel, DeckPanel::Saved);
+        assert_eq!(st(&mut app).profile.saved_decks.len(), 2);
+    }
+
+    #[test]
+    fn starting_empty_preserves_the_draft_and_search_works_from_a_gamepad() {
+        use DeckAction as D;
+        let mut app = fixture();
+        app.profile.active_deck.pop();
+        let draft = app.profile.active_deck.clone();
+        handle(&mut app, D::Show(DeckPanel::New));
+        handle(&mut app, D::ChooseFaction(Faction::Ember));
+        handle(&mut app, D::Empty);
+        assert_eq!(app.profile.saved_decks[0].cards, draft);
+        assert!(app.profile.active_deck.is_empty());
+        assert!(app.collection_ui.owned_only);
+        assert_eq!(app.collection_ui.filter_faction, Some(Faction::Ember));
+        handle(&mut app, D::Show(DeckPanel::Search));
+        for c in "ELF".chars() {
+            handle(&mut app, D::Character(c));
+        }
+        handle(&mut app, D::ApplyName);
+        assert_eq!(app.collection_ui.query, "ELF");
+        handle(&mut app, D::ResetFilters);
+        assert!(app.collection_ui.query.is_empty());
     }
 
     #[test]

@@ -1908,6 +1908,8 @@ dependencies = [
  "fcg-core",
  "fcg-net",
  "fcg-progression",
+ "jni 0.21.1",
+ "ndk-sys 0.6.0+11769913",
  "serde",
  "serde_json",
 ]

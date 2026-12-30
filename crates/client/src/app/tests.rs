@@ -1,7 +1,7 @@
 use super::*;
 use fcg_core::state::{Permanent, Phase};
 
-fn harness() -> App {
+pub(super) fn harness() -> App {
     let mut state = GameAppState::new(DeviceFormFactor::DesktopWindow, 1280, 800);
     state.tutorial_open = false;
     state.profile.tutorial_seen = true;
@@ -26,7 +26,7 @@ fn harness() -> App {
     app
 }
 
-fn st(app: &mut App) -> Mut<'_, GameAppState> {
+pub(super) fn st(app: &mut App) -> Mut<'_, GameAppState> {
     app.world_mut().resource_mut::<GameAppState>()
 }
 
@@ -45,7 +45,7 @@ fn key(app: &mut App, k: KeyCode) {
     keys.clear();
 }
 
-fn pad(app: &mut App, button: GamepadButton) {
+pub(super) fn pad(app: &mut App, button: GamepadButton) {
     let entity = app.world_mut().spawn(Gamepad::default()).id();
     app.world_mut()
         .get_mut::<Gamepad>(entity)
@@ -80,7 +80,7 @@ fn entity_for(app: &mut App, action: &UiAction) -> Entity {
         .unwrap_or_else(|| panic!("missing control {wanted}"))
 }
 
-fn focus(app: &mut App, action: UiAction, gamepad: bool) {
+pub(super) fn focus(app: &mut App, action: UiAction, gamepad: bool) {
     let wanted = key_of(&action);
     for _ in 0..300 {
         if focused(app).as_deref() == Some(wanted.as_str()) {
@@ -224,11 +224,11 @@ fn handheld_back_closes_the_picker_then_focuses_menu_without_activating_it() {
         assert_eq!(focused(&app), Some(key_of(&UiAction::BackToMenu)));
     }
     key(&mut app, KeyCode::Enter);
-    assert_eq!(st(&mut app).screen, AppScreen::MainMenu);
+    assert_eq!(st(&mut app).match_menu, Some(console::MatchMenu::Options));
 }
 
 #[test]
-fn controller_b_and_tv_remote_back_still_leave_the_match() {
+fn controller_b_and_tv_remote_back_cannot_abandon_a_match() {
     for (device, code) in [
         (DeviceFormFactor::Handheld, 97),
         (DeviceFormFactor::AndroidTv, 4),
@@ -238,7 +238,11 @@ fn controller_b_and_tv_remote_back_still_leave_the_match() {
         start(&mut app, PlayerId::P0);
         refresh(&mut app);
         key(&mut app, android(code));
-        assert_eq!(st(&mut app).screen, AppScreen::MainMenu);
+        assert_eq!(st(&mut app).screen, AppScreen::Match);
+        assert_eq!(st(&mut app).match_menu, Some(console::MatchMenu::Options));
+        key(&mut app, android(code));
+        assert!(st(&mut app).match_menu.is_none());
+        assert_eq!(st(&mut app).screen, AppScreen::Match);
     }
 }
 
@@ -448,7 +452,7 @@ fn battlefield_renders_tokens_and_more_than_eight_permanents() {
 }
 
 #[test]
-fn every_rendered_control_on_every_screen_is_reachable_without_a_pointer() {
+fn every_rendered_control_on_every_screen_is_reachable_with_only_a_gamepad() {
     let mut app = harness();
     start(&mut app, PlayerId::P0);
     put(&mut app, "0032", PlayerId::P0);
@@ -466,8 +470,11 @@ fn every_rendered_control_on_every_screen_is_reachable_without_a_pointer() {
         a.lan.handshake_ok = true;
     }
 
+    // Connect before enumerating the dashboard (different tile layout).
+    pad(&mut app, GamepadButton::DPadRight);
     let screens = [
         AppScreen::MainMenu,
+        AppScreen::Quests,
         AppScreen::Campaign,
         AppScreen::CollectionDeckBuilder,
         AppScreen::BoosterOpening,
@@ -510,6 +517,23 @@ fn every_rendered_control_on_every_screen_is_reachable_without_a_pointer() {
 }
 
 fn assert_all_reachable(app: &mut App, screen: AppScreen) {
+    // Focus updates the detail panel. Start the forward traversal on the
+    // final tile so that the exact card-specific controls we count below
+    // are the ones encountered before moving to another card.
+    if screen == AppScreen::CollectionDeckBuilder {
+        for _ in 0..actions(app).len() {
+            pad(app, GamepadButton::DPadLeft);
+            if focused(app).is_some_and(|k| k.starts_with("SelectCard(")) {
+                break;
+            }
+        }
+        assert_eq!(
+            focused(app),
+            Some(key_of(&UiAction::SelectCard(
+                st(app).collection_ui.selected_card_id.clone()
+            )))
+        );
+    }
     let world = app.world_mut();
     let rendered: Vec<(Entity, UiAction)> = {
         let mut q = world.query::<(Entity, &Button, Option<&UiAction>)>();
@@ -545,11 +569,11 @@ fn assert_all_reachable(app: &mut App, screen: AppScreen) {
         if let Some(k) = focused(app) {
             seen.insert(k);
         }
-        key(app, KeyCode::ArrowRight);
+        pad(app, GamepadButton::DPadRight);
     }
     assert_eq!(
         seen, expected,
-        "controller/keyboard did not reach every control on {screen:?}"
+        "gamepad did not reach every control on {screen:?}"
     );
 }
 
@@ -1007,4 +1031,172 @@ fn opponent_draw_does_not_expose_private_card_names() {
         },
     );
     assert_eq!(a.cinema.last_face(), None);
+}
+
+#[test]
+fn controller_menus_protect_live_and_solo_matches_and_restore_the_last_card() {
+    use console::{MatchMenu, MenuAction};
+    use GamepadButton::*;
+    for guest in [false, true] {
+        let mut app = harness();
+        start(&mut app, PlayerId::P0);
+        if guest {
+            sync_guest(&mut app);
+        }
+        refresh(&mut app);
+        focus(&mut app, UiAction::PlayHandCard(1), true);
+        let before = focused(&app);
+        pad(&mut app, Start);
+        assert_eq!(st(&mut app).match_menu, Some(MatchMenu::Options));
+        assert_eq!(
+            focused(&app),
+            Some(key_of(&UiAction::Menu(MenuAction::Resume)))
+        );
+        let phase = st(&mut app).match_state.as_ref().unwrap().phase;
+        pad(&mut app, West);
+        assert_eq!(st(&mut app).match_state.as_ref().unwrap().phase, phase);
+        pad(&mut app, South);
+        assert_eq!(focused(&app), before);
+        for action in [MenuAction::Concede, MenuAction::Leave] {
+            pad(&mut app, East);
+            focus(&mut app, UiAction::Menu(action), true);
+            pad(&mut app, South);
+            assert_eq!(
+                focused(&app),
+                Some(key_of(&UiAction::Menu(MenuAction::Cancel)))
+            );
+            pad(&mut app, South);
+            assert!(st(&mut app).match_menu.is_none());
+            assert_eq!(st(&mut app).screen, AppScreen::Match);
+        }
+        pad(&mut app, East);
+        focus(&mut app, UiAction::Menu(MenuAction::Leave), true);
+        pad(&mut app, South);
+        focus(&mut app, UiAction::Menu(MenuAction::Confirm), true);
+        pad(&mut app, South);
+        assert_eq!(st(&mut app).screen, AppScreen::MainMenu);
+    }
+}
+
+#[test]
+fn gamepad_bumpers_visit_both_fields_hand_and_pass() {
+    use GamepadButton::*;
+    let mut app = harness();
+    start(&mut app, PlayerId::P0);
+    let ally = put(&mut app, "0001", PlayerId::P0);
+    let enemy = put(&mut app, "0002", PlayerId::P1);
+    refresh(&mut app);
+    focus(&mut app, UiAction::PlayHandCard(0), true);
+    for target in [
+        UiAction::PermanentClicked(ally),
+        UiAction::PermanentClicked(enemy),
+        UiAction::PassPriority,
+        UiAction::PlayHandCard(0),
+    ] {
+        pad(&mut app, RightTrigger);
+        assert_eq!(focused(&app), Some(key_of(&target)));
+    }
+    pad(&mut app, LeftTrigger);
+    assert_eq!(focused(&app), Some(key_of(&UiAction::PassPriority)));
+}
+
+#[test]
+fn connection_and_disconnect_change_prompts_without_leaving_a_match() {
+    let mut app = harness();
+    start(&mut app, PlayerId::P0);
+    refresh(&mut app);
+    let unpadded = st(&mut app).ui_bounds();
+    let device = app.world_mut().spawn(Gamepad::default()).id();
+    app.update();
+    assert!(st(&mut app).controller_mode());
+    assert!(st(&mut app).ui_bounds().height() < unpadded.height());
+    assert!(st(&mut app).nav.visible);
+    let other = app.world_mut().spawn(Gamepad::default()).id();
+    app.world_mut().despawn(device);
+    app.update();
+    assert!(st(&mut app).controller_mode());
+    app.world_mut().despawn(other);
+    app.update();
+    assert!(!st(&mut app).controller_mode());
+    assert_eq!(st(&mut app).ui_bounds(), unpadded);
+    assert_eq!(st(&mut app).screen, AppScreen::Match);
+}
+
+#[test]
+fn sticks_respect_deadzone_scroll_and_open_moves_without_playing_a_card() {
+    let mut app = harness();
+    let id = app.world_mut().spawn(Gamepad::default()).id();
+    app.update();
+    let before = focused(&app);
+    st(&mut app).input_router.bindings.stick_deadzone = 0.65;
+    let set = |app: &mut App, axis: GamepadAxis, value: f32| {
+        app.world_mut()
+            .get_mut::<Gamepad>(id)
+            .unwrap()
+            .analog_mut()
+            .set(axis, value);
+    };
+    set(&mut app, GamepadAxis::LeftStickX, 0.6);
+    app.update();
+    assert_eq!(focused(&app), before);
+    set(&mut app, GamepadAxis::LeftStickX, 0.9);
+    app.update();
+    assert_eq!(focused(&app), Some(key_of(&UiAction::OpenCollection)));
+    set(&mut app, GamepadAxis::LeftStickX, 0.);
+    set(&mut app, GamepadAxis::RightStickY, -1.);
+    app.update();
+    assert!(navigation::saved_scroll(&st(&mut app), 0).offset_y > 0.);
+    assert!(!st(&mut app).nav.inspecting);
+    set(&mut app, GamepadAxis::RightStickY, 0.);
+    start(&mut app, PlayerId::P0);
+    refresh(&mut app);
+    pad(&mut app, GamepadButton::LeftThumb);
+    assert!(st(&mut app).picker.is_some());
+    pad(&mut app, GamepadButton::East);
+    assert!(st(&mut app).picker.is_none());
+}
+
+#[test]
+fn holding_a_direction_repeats_but_holding_select_never_confirms_twice() {
+    use bevy::time::TimeUpdateStrategy;
+    let mut app = harness();
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    let id = app.world_mut().spawn(Gamepad::default()).id();
+    app.update();
+    let button = |app: &mut App, b, down| {
+        let mut pad = app.world_mut().get_mut::<Gamepad>(id).unwrap();
+        let input = pad.digital_mut();
+        input.clear();
+        if down {
+            input.press(b);
+        } else {
+            input.release(b);
+        }
+    };
+    button(&mut app, GamepadButton::DPadRight, true);
+    app.update();
+    let next = focused(&app);
+    assert_eq!(next, Some(key_of(&UiAction::OpenCollection)));
+    for _ in 0..3 {
+        button(&mut app, GamepadButton::DPadRight, true);
+        app.update();
+        assert_eq!(focused(&app), next);
+    }
+    app.update();
+    assert_ne!(focused(&app), next);
+    button(&mut app, GamepadButton::DPadRight, false);
+    pad(&mut app, GamepadButton::West);
+    button(&mut app, GamepadButton::South, true);
+    app.update();
+    for _ in 0..8 {
+        button(&mut app, GamepadButton::South, true);
+        app.update();
+    }
+    assert_eq!(
+        st(&mut app).collection_ui.panel,
+        crate::screens::DeckPanel::New
+    );
+    assert!(st(&mut app).profile.saved_decks.is_empty());
 }

@@ -1,10 +1,9 @@
 //! Unified Touch + Xbox/Android/Windows Gamepad + Mouse & Keyboard input layer.
 //!
-//! Every screen and game action is reachable from Touch, Gamepad (Xbox/XInput on
-//! Windows and Bluetooth/USB gamepad on Android via Bevy's `gilrs`), or Mouse &
-//! Keyboard on Windows. Button prompts use generic glyphs (never Microsoft logos)
-//! and switch automatically based on the most recent input device used.
+//! Windows gamepads and Android native events share action bindings. Generic
+//! controller prompts use the active bindings, including player customizations.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Active input prompt mode shown in the HUD.
@@ -16,7 +15,7 @@ pub enum InputMode {
 }
 
 /// Semantic UI & gameplay actions consumed by every screen and duel view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SemanticUiAction {
     Select,
     Back,
@@ -42,7 +41,7 @@ pub enum SemanticUiAction {
 }
 
 /// Standard Xbox-layout gamepad buttons (rendered with generic glyphs, never trademarked logos).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GamepadButton {
     South,
     East,
@@ -58,10 +57,39 @@ pub enum GamepadButton {
     DpadRight,
     Start,
     SelectView,
+    LeftStickPress,
     RightStickPress,
 }
 
-/// Raw gamepad events from `gilrs` (XInput on Windows; Android GameActivity on phones/TV).
+impl GamepadButton {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::South => "[A]",
+            Self::East => "[B]",
+            Self::West => "[X]",
+            Self::North => "[Y]",
+            Self::LeftBumper => "[LB]",
+            Self::RightBumper => "[RB]",
+            Self::LeftTrigger => "[LT]",
+            Self::RightTrigger => "[RT]",
+            Self::DpadUp => "[UP]",
+            Self::DpadDown => "[DOWN]",
+            Self::DpadLeft => "[LEFT]",
+            Self::DpadRight => "[RIGHT]",
+            Self::Start => "[MENU]",
+            Self::SelectView => "[VIEW]",
+            Self::LeftStickPress => "[LS]",
+            Self::RightStickPress => "[RS]",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        let glyph = self.glyph();
+        &glyph[1..glyph.len() - 1]
+    }
+}
+
+/// Events from the platform's controller backend.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RawGamepadEvent {
     Connected { id: u32 },
@@ -111,8 +139,40 @@ pub enum KeyCode {
     Digit(u8), // 1..=9
 }
 
+/// A stable presentation order also resolves the alternate inspect shortcut
+/// on the right stick: prompts prefer the player's chosen face/shoulder button.
+pub const EDITABLE_BINDINGS: [(GamepadButton, SemanticUiAction); 10] = {
+    use GamepadButton as B;
+    use SemanticUiAction as S;
+    [
+        (B::South, S::Select),
+        (B::East, S::Back),
+        (B::West, S::PassPriority),
+        (B::North, S::Inspect),
+        (B::LeftBumper, S::CycleZonePrev),
+        (B::RightBumper, S::CycleZoneNext),
+        (B::LeftTrigger, S::ScrollHandLeft),
+        (B::RightTrigger, S::ScrollHandRight),
+        (B::Start, S::OpenMenu),
+        (B::SelectView, S::ToggleFullControl),
+    ]
+};
+
+const FIXED_BINDINGS: [(GamepadButton, SemanticUiAction); 6] = {
+    use GamepadButton as B;
+    use SemanticUiAction as S;
+    [
+        (B::DpadUp, S::NavigateUp),
+        (B::DpadDown, S::NavigateDown),
+        (B::DpadLeft, S::NavigateLeft),
+        (B::DpadRight, S::NavigateRight),
+        (B::LeftStickPress, S::Target),
+        (B::RightStickPress, S::Inspect),
+    ]
+};
+
 /// Remappable gamepad bindings.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GamepadBindings {
     pub map: HashMap<GamepadButton, SemanticUiAction>,
     pub stick_deadzone: f32,
@@ -120,64 +180,51 @@ pub struct GamepadBindings {
 
 impl Default for GamepadBindings {
     fn default() -> Self {
-        let mut map = HashMap::new();
-        map.insert(GamepadButton::South, SemanticUiAction::Select);
-        map.insert(GamepadButton::East, SemanticUiAction::Back);
-        map.insert(GamepadButton::West, SemanticUiAction::PassPriority);
-        map.insert(GamepadButton::North, SemanticUiAction::Inspect);
-        map.insert(GamepadButton::LeftBumper, SemanticUiAction::CycleZonePrev);
-        map.insert(GamepadButton::RightBumper, SemanticUiAction::CycleZoneNext);
-        map.insert(GamepadButton::LeftTrigger, SemanticUiAction::ScrollHandLeft);
-        map.insert(
-            GamepadButton::RightTrigger,
-            SemanticUiAction::ScrollHandRight,
-        );
-        map.insert(GamepadButton::DpadUp, SemanticUiAction::NavigateUp);
-        map.insert(GamepadButton::DpadDown, SemanticUiAction::NavigateDown);
-        map.insert(GamepadButton::DpadLeft, SemanticUiAction::NavigateLeft);
-        map.insert(GamepadButton::DpadRight, SemanticUiAction::NavigateRight);
-        map.insert(GamepadButton::Start, SemanticUiAction::OpenMenu);
-        map.insert(
-            GamepadButton::SelectView,
-            SemanticUiAction::ToggleFullControl,
-        );
-        map.insert(GamepadButton::RightStickPress, SemanticUiAction::Inspect);
         Self {
-            map,
+            map: EDITABLE_BINDINGS
+                .into_iter()
+                .chain(FIXED_BINDINGS)
+                .collect(),
             stick_deadzone: 0.45,
         }
     }
 }
 
 impl GamepadBindings {
+    /// Swap the assignment when the requested action is already mapped.
     pub fn rebind(&mut self, button: GamepadButton, action: SemanticUiAction) {
+        if let (Some(from), Some(previous)) =
+            (self.button_for(action), self.map.get(&button).copied())
+        {
+            self.map.insert(from, previous);
+        }
         self.map.insert(button, action);
+    }
+
+    pub fn button_for(&self, action: SemanticUiAction) -> Option<GamepadButton> {
+        EDITABLE_BINDINGS
+            .iter()
+            .chain(&FIXED_BINDINGS)
+            .find_map(|&(button, _)| (self.map.get(&button) == Some(&action)).then_some(button))
+    }
+
+    /// Validate saved settings independently of gameplay data. Missing or
+    /// duplicated assignments could leave a player unable to confirm or exit.
+    pub fn valid_layout(&self) -> bool {
+        (0.20..=0.80).contains(&self.stick_deadzone)
+            && FIXED_BINDINGS
+                .iter()
+                .all(|(b, a)| self.map.get(b) == Some(a))
+            && EDITABLE_BINDINGS.iter().all(|(_, action)| {
+                EDITABLE_BINDINGS
+                    .iter()
+                    .any(|(b, _)| self.map.get(b) == Some(action))
+            })
     }
 
     /// Return a generic glyph label (never trademarked console logos).
     pub fn generic_glyph_for(&self, action: SemanticUiAction) -> Option<&'static str> {
-        let btn = self
-            .map
-            .iter()
-            .find(|(_, &a)| a == action)
-            .map(|(&b, _)| b)?;
-        Some(match btn {
-            GamepadButton::South => "[A]",
-            GamepadButton::East => "[B]",
-            GamepadButton::West => "[X]",
-            GamepadButton::North => "[Y]",
-            GamepadButton::LeftBumper => "[LB]",
-            GamepadButton::RightBumper => "[RB]",
-            GamepadButton::LeftTrigger => "[LT]",
-            GamepadButton::RightTrigger => "[RT]",
-            GamepadButton::DpadUp => "[UP]",
-            GamepadButton::DpadDown => "[DOWN]",
-            GamepadButton::DpadLeft => "[LEFT]",
-            GamepadButton::DpadRight => "[RIGHT]",
-            GamepadButton::Start => "[MENU]",
-            GamepadButton::SelectView => "[VIEW]",
-            GamepadButton::RightStickPress => "[RS]",
-        })
+        self.button_for(action).map(GamepadButton::glyph)
     }
 }
 
@@ -332,14 +379,17 @@ impl InputRouter {
                     })
                 }
             }
-            RawGamepadEvent::RightStick { x, y } => {
-                let dz = self.bindings.stick_deadzone;
-                if x.abs() < dz && y.abs() < dz {
+            RawGamepadEvent::RightStick { y, .. } => {
+                if !y.is_finite() || y.abs() <= self.bindings.stick_deadzone {
                     return None;
                 }
                 self.mode = InputMode::Gamepad;
                 self.focus.visible = true;
-                Some(SemanticUiAction::Inspect)
+                Some(if y > 0. {
+                    SemanticUiAction::ScrollHandLeft
+                } else {
+                    SemanticUiAction::ScrollHandRight
+                })
             }
         }
     }
@@ -441,7 +491,13 @@ mod tests {
             Some(SemanticUiAction::Select)
         );
         assert_eq!(
-            router.handle_gamepad(RawGamepadEvent::RightStick { x: 0.8, y: 0.0 }),
+            router.handle_gamepad(RawGamepadEvent::RightStick { x: 0., y: -0.8 }),
+            Some(SemanticUiAction::ScrollHandRight)
+        );
+        assert_eq!(
+            router.handle_gamepad(RawGamepadEvent::ButtonPressed(
+                GamepadButton::RightStickPress
+            )),
             Some(SemanticUiAction::Inspect)
         );
         assert_eq!(
@@ -519,5 +575,22 @@ mod tests {
         router.handle_gamepad(RawGamepadEvent::Disconnected { id: 7 });
         assert_eq!(router.mode, InputMode::Touch);
         assert!(!router.focus.visible);
+    }
+
+    #[test]
+    fn every_controller_swap_is_reversible_and_updates_prompts() {
+        let defaults = GamepadBindings::default();
+        for &(target, old) in &EDITABLE_BINDINGS {
+            for &(from, action) in &EDITABLE_BINDINGS {
+                let mut layout = defaults.clone();
+                layout.rebind(target, action);
+                assert!(layout.valid_layout());
+                assert_eq!(layout.button_for(action), Some(target));
+                assert_eq!(layout.generic_glyph_for(action), Some(target.glyph()));
+                assert_eq!(layout.button_for(old), Some(from));
+                layout.rebind(from, action);
+                assert_eq!(layout, defaults);
+            }
+        }
     }
 }

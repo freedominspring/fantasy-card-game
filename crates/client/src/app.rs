@@ -1,7 +1,7 @@
 //! Fantasy Card Game — Bevy 0.15 + gilrs Cross-Platform Graphical Client.
 //!
 //! By Melodium House (https://MelodiumHouse.com) — MIT License.
-//! Supports Touch, Mouse & Keyboard, Xbox/Android Gamepad (gilrs), and Android TV Remote
+//! Supports Touch, Mouse & Keyboard, Xbox/Android gamepads (gilrs and NativeActivity), and Android TV Remote
 //! across Portrait Phone, Landscape Phone, Android TV, and Desktop layouts.
 
 use crate::audio::{event_to_sfx, AudioSettings, SfxBank};
@@ -37,12 +37,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
+mod android_pad;
 mod board;
 mod celebration;
 mod cinematics;
+mod console;
 mod decks;
 mod lan;
 mod navigation;
+mod pad_settings;
 mod rewards;
 mod safe_area;
 mod theater;
@@ -100,9 +103,11 @@ pub fn run_app(form_factor: DeviceFormFactor, win_size: Option<(f32, f32)>) {
                 step_fx_and_auto_pass,
                 rebuild_ui_when_dirty,
                 navigation::render_focus,
+                console::prompts,
             )
                 .chain(),
         );
+    android_pad::install(&mut game);
     theater::install(&mut game);
     board::install(&mut game);
     cinematics::install(&mut game);
@@ -186,6 +191,8 @@ struct GameAppState {
     form_factor: DeviceFormFactor,
     layout: LayoutSpec,
     input_router: InputRouter,
+    pad_settings: pad_settings::Editor,
+    match_menu: Option<console::MatchMenu>,
     difficulty: Difficulty,
     match_mode: MatchMode,
     match_state: Option<GameState>,
@@ -258,7 +265,9 @@ impl GameAppState {
             screen: AppScreen::MainMenu,
             form_factor,
             layout,
-            input_router: InputRouter::default(),
+            input_router: pad_settings::load_router(),
+            pad_settings: default(),
+            match_menu: None,
             difficulty: Difficulty::Normal,
             match_mode: MatchMode::QuickAi(Difficulty::Normal),
             match_state: None,
@@ -498,6 +507,8 @@ struct UiRoot;
 
 #[derive(Component, Clone, Debug)]
 enum UiAction {
+    Pad(pad_settings::Action),
+    Menu(console::MenuAction),
     AllLegalMoves,
     TradePage(isize),
     InspectCard(String),
@@ -664,6 +675,7 @@ fn android_button(key: KeyCode) -> Option<FcgGamepadButton> {
         103 => FcgGamepadButton::RightBumper,
         104 => FcgGamepadButton::LeftTrigger,
         105 => FcgGamepadButton::RightTrigger,
+        106 => FcgGamepadButton::LeftStickPress,
         107 => FcgGamepadButton::RightStickPress,
         108 => FcgGamepadButton::Start,
         109 => FcgGamepadButton::SelectView,
@@ -673,10 +685,16 @@ fn android_button(key: KeyCode) -> Option<FcgGamepadButton> {
 
 fn handle_keyboard_and_gamepad_input(
     keys: Res<ButtonInput<KeyCode>>,
-    gamepads: Query<&Gamepad>,
+    gamepads: Query<(Entity, &Gamepad)>,
+    time: Res<Time>,
+    windows: Query<&Window>,
     mut app: ResMut<GameAppState>,
     tree: navigation::UiTree,
 ) {
+    console::sync_connections(&mut app, &gamepads);
+    if !windows.is_empty() && !windows.iter().any(|w| w.focused) {
+        return;
+    }
     let mut actions: Vec<SemanticUiAction> = Vec::new();
 
     // Letters, spaces and backspace belong to the active deck name editor.
@@ -796,7 +814,22 @@ fn handle_keyboard_and_gamepad_input(
         app.dirty = true;
     }
 
-    // Android TV remotes and controllers arrive via winit. gilrs has no Android backend.
+    // Android TV remotes can report ordinary arrow keys. The system keys
+    // stay independent of the remappable physical controller buttons.
+    if cfg!(target_os = "android")
+        && keys.get_just_pressed().any(|k| {
+            matches!(
+                k,
+                KeyCode::ArrowLeft
+                    | KeyCode::ArrowRight
+                    | KeyCode::ArrowUp
+                    | KeyCode::ArrowDown
+                    | KeyCode::Enter
+            )
+        })
+    {
+        app.input_router.mode = InputMode::Gamepad;
+    }
     for key in keys.get_just_pressed().copied() {
         // An edge gesture can send system Back while the player taps Pass.
         // Close the active overlay or focus Menu, leaving the match connected.
@@ -807,12 +840,27 @@ fn handle_keyboard_and_gamepad_input(
                     ANDROID_KEYCODE_BACK,
                 ))
         {
-            actions.push(SemanticUiAction::OpenMenu);
-            continue;
+            navigation::system_back(&mut app, &tree);
+            return;
         }
         let Some(button) = android_button(key) else {
             continue;
         };
+        if matches!(
+            key,
+            KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Android(4 | 23))
+        ) {
+            app.input_router.mode = InputMode::Gamepad;
+            actions.push(if button == FcgGamepadButton::East {
+                SemanticUiAction::Back
+            } else {
+                SemanticUiAction::Select
+            });
+            continue;
+        }
+        if pad_settings::capture(&mut app, button) {
+            return;
+        }
         if let Some(action) = app
             .input_router
             .handle_gamepad(RawGamepadEvent::ButtonPressed(button))
@@ -821,8 +869,8 @@ fn handle_keyboard_and_gamepad_input(
         }
     }
 
-    // Gamepads exposed by Bevy gilrs.
-    for gp in &gamepads {
+    // Standard Bevy gamepads, including the Android input bridge.
+    for (_, gp) in &gamepads {
         let checks = [
             (GamepadButton::DPadUp, FcgGamepadButton::DpadUp),
             (GamepadButton::DPadDown, FcgGamepadButton::DpadDown),
@@ -838,10 +886,14 @@ fn handle_keyboard_and_gamepad_input(
             (GamepadButton::LeftTrigger2, FcgGamepadButton::LeftTrigger),
             (GamepadButton::RightTrigger2, FcgGamepadButton::RightTrigger),
             (GamepadButton::Select, FcgGamepadButton::SelectView),
+            (GamepadButton::LeftThumb, FcgGamepadButton::LeftStickPress),
             (GamepadButton::RightThumb, FcgGamepadButton::RightStickPress),
         ];
         for (bevy_btn, fcg_btn) in checks {
             if gp.just_pressed(bevy_btn) {
+                if pad_settings::capture(&mut app, fcg_btn) {
+                    return;
+                }
                 if let Some(a) = app
                     .input_router
                     .handle_gamepad(RawGamepadEvent::ButtonPressed(fcg_btn))
@@ -852,8 +904,13 @@ fn handle_keyboard_and_gamepad_input(
         }
     }
 
-    if let Some(direction) = navigation::stick_input(&mut app, &gamepads) {
-        actions.push(direction);
+    if let Some(direction) = navigation::stick_input(&mut app, &gamepads, time.delta_secs()) {
+        if actions.is_empty() {
+            actions.push(direction);
+        }
+    }
+    if actions.is_empty() {
+        return;
     }
     let controls = tree.controls(&app);
     for action in actions {
@@ -1162,7 +1219,7 @@ fn track_card_hover(
     interactions: Query<(&Interaction, &UiAction), Changed<Interaction>>,
     mut app: ResMut<GameAppState>,
 ) {
-    if app.nav.inspecting {
+    if app.nav.inspecting || app.controller_mode() || app.match_menu.is_some() {
         return;
     }
     for (interaction, action) in &interactions {
@@ -1218,7 +1275,11 @@ fn step_fx_and_auto_pass(time: Res<Time>, mut app: ResMut<GameAppState>) {
     if !app.reduced_motion && app.cinema.busy() {
         return;
     }
-    if app.screen == AppScreen::Match && app.auto_pass && app.picker.is_none() && !app.tutorial_open
+    if app.screen == AppScreen::Match
+        && app.match_menu.is_none()
+        && app.auto_pass
+        && app.picker.is_none()
+        && !app.tutorial_open
     {
         app.auto_pass_cooldown -= dt;
         if app.auto_pass_cooldown <= 0.0 {
@@ -1287,8 +1348,16 @@ fn handle_ui_button_clicks(
         if !matches!(action, UiAction::Deck(_)) {
             app.collection_ui.confirmation = None;
         }
+        if !pointer
+            && app.controller_mode()
+            && !matches!(action, UiAction::PassPriority | UiAction::PlayHandCard(_))
+        {
+            app.pending_sfx.push("ui_click".into());
+        }
         let action = &action;
         match action.clone() {
+            UiAction::Pad(action) => pad_settings::handle(&mut app, action),
+            UiAction::Menu(action) => console::menu_action(&mut app, action),
             UiAction::AllLegalMoves => open_all_legal_moves(&mut app),
             UiAction::TradePage(delta) => {
                 let max_page = app.profile.collection.owned.len().saturating_sub(1) / 18;
@@ -1361,6 +1430,9 @@ fn handle_ui_button_clicks(
                     format!("Visit {}", app.credits.website_display)
                 };
                 app.dirty = true;
+            }
+            UiAction::BackToMenu if app.screen == AppScreen::Match => {
+                console::open_match_menu(&mut app, console::MatchMenu::Options);
             }
             UiAction::BackToMenu if decks::back(&mut app) => {}
             UiAction::BackToMenu => {
@@ -1452,27 +1524,32 @@ fn handle_ui_button_clicks(
             }
             // Collection & Deck Builder
             UiAction::FilterFaction(f) => {
+                app.collection_ui.status_message.clear();
                 app.collection_ui.filter_faction = f;
                 app.collection_ui.page = 0;
                 app.dirty = true;
             }
             UiAction::ToggleDeckOnly => {
+                app.collection_ui.status_message.clear();
                 app.collection_ui.deck_only = !app.collection_ui.deck_only;
                 app.collection_ui.page = 0;
                 app.dirty = true;
             }
             UiAction::Deck(action) => decks::handle(&mut app, action),
             UiAction::ToggleOwnedOnly => {
+                app.collection_ui.status_message.clear();
                 app.collection_ui.owned_only = !app.collection_ui.owned_only;
                 app.collection_ui.page = 0;
                 app.dirty = true;
             }
             UiAction::CollectionPage(delta) => {
+                app.collection_ui.status_message.clear();
                 let next = (app.collection_ui.page as isize + delta).max(0) as usize;
                 app.collection_ui.page = next;
                 app.dirty = true;
             }
             UiAction::SelectCard(id) => {
+                app.collection_ui.status_message.clear();
                 app.collection_ui.selected_card_id = id;
                 app.dirty = true;
             }
@@ -1670,7 +1747,7 @@ fn handle_ui_button_clicks(
                     apply_local_player_action(&mut app, Action::PassPriority);
                 }
             }
-            UiAction::Concede => apply_local_player_action(&mut app, Action::Concede),
+            UiAction::Concede => console::open_match_menu(&mut app, console::MatchMenu::Concede),
             UiAction::VictoryButton(btn) => match btn {
                 VictoryButton::Rematch
                     if matches!(app.match_mode, MatchMode::LanHost | MatchMode::LanGuest) =>
@@ -1719,6 +1796,7 @@ fn step_ai_lan_and_events(
 
     // A backgrounded window or a waiting LAN guest must not accrue play time.
     if app.screen == AppScreen::Match
+        && app.match_menu.is_none()
         && windows.iter().any(|w| w.focused)
         && (app.match_mode != MatchMode::LanGuest || app.lan.guest_view.is_some())
     {
@@ -1759,6 +1837,7 @@ fn step_ai_lan_and_events(
 
     // Let the player see the impact of each move before the next automated action.
     if app.screen == AppScreen::Match
+        && app.match_menu.is_none()
         && (app.reduced_motion || !app.cinema.busy())
         && !matches!(app.match_mode, MatchMode::LanHost | MatchMode::LanGuest)
     {
@@ -1922,6 +2001,14 @@ fn rebuild_ui_when_dirty(
     art: Res<theater::Art>,
     mut app: ResMut<GameAppState>,
 ) {
+    if app.screen != AppScreen::Match {
+        app.match_menu = None;
+    }
+    if app.nav.console != app.controller_mode() {
+        app.nav.console = app.controller_mode();
+        app.nav.follow = true;
+        app.dirty = true;
+    }
     navigation::sync(&mut app);
     if !app.dirty {
         return;
@@ -1961,6 +2048,9 @@ fn rebuild_ui_when_dirty(
         root.insert((navigation::ScrollArea(0), navigation::saved_scroll(&app, 0)));
     }
     root.with_children(|root| match screen {
+        AppScreen::MainMenu if console::dashboard_enabled(&app) => {
+            console::dashboard(root, &mut app, &art, &asset_server, &images)
+        }
         AppScreen::MainMenu => theater::menu(root, &app, &art),
         AppScreen::Quests => rewards::build_quests_ui(root, &app),
         AppScreen::Campaign => build_campaign_ui(root, &app),
@@ -1977,6 +2067,12 @@ fn rebuild_ui_when_dirty(
         AppScreen::Match => board::build_match_ui(root, &mut app, &asset_server, &images, &art),
     });
 
+    if let Some(menu) = app.match_menu {
+        commands
+            .spawn(overlay_bundle(0.75, bounds, app.viewport))
+            .with_children(|panel| console::match_menu(panel, &app, &art, menu));
+        return;
+    }
     if let Some(card_id) = app.hovered_card.clone() {
         if app.screen == AppScreen::Match || app.nav.inspecting {
             // Show the full resolution face when explicitly inspecting a card.
@@ -1990,7 +2086,10 @@ fn rebuild_ui_when_dirty(
             }
             .clamp(90., max_width);
             commands
-                .spawn(zoom_preview_bundle(art_width, wide, bounds))
+                .spawn((
+                    zoom_preview_bundle(art_width, wide, bounds),
+                    GlobalZIndex(if app.nav.inspecting { 101 } else { 60 }),
+                ))
                 .with_children(|z| {
                     build_zoom_preview(z, &mut app, &asset_server, &images, &card_id, art_width)
                 });
@@ -2227,7 +2326,7 @@ fn build_lan_lobby_ui(root: &mut ChildBuilder, app: &GameAppState) {
 
         if peers.is_empty() {
             col.spawn((
-                Text::new("No LAN hosts detected yet. Tap 'Host LAN Session' on one device or type Host IP (0-9, '.', Backspace)."),
+                Text::new("No LAN hosts detected yet. Select 'Host LAN Session' on one device or enter the host IP."),
                 TextFont { font_size: 13.0, ..default() },
                 TextColor(Color::srgb(0.68, 0.72, 0.80)),
             ));
@@ -2286,23 +2385,43 @@ fn build_lan_trade_ui(root: &mut ChildBuilder, app: &GameAppState) {
             Text::new(format!(
                 "LAN TRADE  |  Your Offer: {} cards ({})  |  Peer Offer: {} cards ({})",
                 app.trade_ui.my_offer_serials.len(),
-                if app.trade_ui.my_locked { "LOCKED" } else { "Editing" },
+                if app.trade_ui.my_locked {
+                    "LOCKED"
+                } else {
+                    "Editing"
+                },
                 app.trade_ui.peer_offer_cards.len(),
-                if app.trade_ui.peer_locked { "LOCKED" } else { "Editing" }
+                if app.trade_ui.peer_locked {
+                    "LOCKED"
+                } else {
+                    "Editing"
+                }
             )),
-            TextFont { font_size: 18.0, ..default() },
+            TextFont {
+                font_size: 18.0,
+                ..default()
+            },
             TextColor(Color::srgb(0.96, 0.86, 0.52)),
         ));
 
         col.spawn((
             Text::new(&app.trade_ui.status_message),
-            TextFont { font_size: 14.0, ..default() },
+            TextFont {
+                font_size: 14.0,
+                ..default()
+            },
             TextColor(Color::WHITE),
         ));
 
         app.render_trade_summary(col);
         if app.trade_ui.my_confirmed {
-            spawn_btn(col, "Disconnect", UiAction::LanDisconnect, Color::srgb(0.50, 0.20, 0.22), false);
+            spawn_btn(
+                col,
+                "Disconnect",
+                UiAction::LanDisconnect,
+                Color::srgb(0.50, 0.20, 0.22),
+                false,
+            );
             return;
         }
 
@@ -2312,7 +2431,13 @@ fn build_lan_trade_ui(root: &mut ChildBuilder, app: &GameAppState) {
             ..default()
         })
         .with_children(|row| {
-            spawn_btn(row, "1. Lock Offer", UiAction::TradeLockOffer, Color::srgb(0.24, 0.38, 0.56), !app.trade_ui.my_locked);
+            spawn_btn(
+                row,
+                "1. Lock Offer",
+                UiAction::TradeLockOffer,
+                Color::srgb(0.24, 0.38, 0.56),
+                !app.trade_ui.my_locked,
+            );
             spawn_btn(
                 row,
                 "2. Confirm Trade",
@@ -2324,12 +2449,21 @@ fn build_lan_trade_ui(root: &mut ChildBuilder, app: &GameAppState) {
                 },
                 app.trade_ui.my_locked && app.trade_ui.peer_locked,
             );
-            spawn_btn(row, "Abort Trade", UiAction::TradeAbort, Color::srgb(0.50, 0.20, 0.22), false);
+            spawn_btn(
+                row,
+                "Abort Trade",
+                UiAction::TradeAbort,
+                Color::srgb(0.50, 0.20, 0.22),
+                false,
+            );
         });
 
         col.spawn((
-            Text::new("Tap your owned cards below to add/remove from offer (ownership & supply caps enforced):"),
-            TextFont { font_size: 13.0, ..default() },
+            Text::new("Select cards below to add them to your offer or remove them."),
+            TextFont {
+                font_size: 13.0,
+                ..default()
+            },
             TextColor(Color::srgb(0.82, 0.86, 0.94)),
         ));
 
@@ -2575,7 +2709,7 @@ fn build_zoom_preview(
         if app.nav.inspecting {
             spawn_btn(
                 z,
-                "Close (B / Esc)",
+                "Close",
                 UiAction::CloseInspect,
                 Color::srgb(0.26, 0.28, 0.34),
                 false,
@@ -2664,9 +2798,7 @@ fn build_target_picker(o: &mut ChildBuilder, app: &GameAppState) {
             ));
         }
         panel.spawn((
-            Text::new(
-                "Tap a target, click it, or use D-pad / arrows and A / Enter. B / Esc cancels.",
-            ),
+            Text::new("Choose a move or select Cancel to return to the board."),
             TextFont {
                 font_size: 12.0,
                 ..default()

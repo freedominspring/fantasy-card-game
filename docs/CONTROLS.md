@@ -1,50 +1,39 @@
-# Controls & Input Mapping (Touch, Xbox/Android Gamepad, Mouse & Keyboard)
+# Controls
 
-All three input modes route through `crates/client/src/input.rs` (`InputRouter`) into one shared `SemanticUiAction` enum. Every screen, menu, deck-builder, trade window, and duel action is 100% reachable from any single input device.
+Connect a gamepad before launch or during play. Look for a bright outline on the selected control and button prompts along the bottom. On wider screens, the home screen expands into a dashboard with Campaign and Decks tiles. Touch, mouse clicks and keyboard navigation switch the layout back. Using the controller again restores its prompts.
 
-- **Auto-switching prompts:** HUD glyphs switch automatically to Touch, Gamepad, or Mouse & Keyboard based on the last input event or controller hot-plug.
-- **Generic button glyphs:** Controller prompts render our own clean generic glyphs (`[A]`, `[B]`, `[X]`, `[Y]`, `[LB]`, `[RB]`, `[LT]`, `[RT]`) — never trademarked Microsoft/Xbox logos.
-- **Hot-plugging & remapping:** Connecting or disconnecting a Bluetooth/USB controller (Android `GameActivity` / Windows XInput via `gilrs`) updates `InputMode` live without pausing or losing match state. All gamepad and keyboard bindings are remappable via `GamepadBindings::rebind` and `KeyboardBindings::rebind`.
+## First deck with a gamepad
 
-## Unified Mapping Table
+1. From Home press **X** for Decks, then **A** for New deck.
+2. Leave **Best fit** selected or choose up to two factions. Adjust the mix of lands, soldiers, spells and relics if you want. Check the preview, then press **X** to build and save a 40-card list from your collection. You can also start empty. The previous deck stays available in Saved decks.
+3. Use **View** to switch between your deck and the collection. **LB** and **RB** change pages. Open Search to use the on-screen keyboard. **X** erases a character and **Menu** accepts the text. The same keyboard works for deck names.
+4. Focus a card to see its details. **Y** enlarges it. **A** adds a copy if available. At 40 cards, **A** on an available card lets you pick a card to replace. **X** removes one copy of a focused card in the deck.
+5. To keep particular cards when using **Auto-fill**, lock them first. Check the proposed mix before confirming. From the collection use **Menu** to save a copy, or **Test vs AI** to try the deck.
 
-| Semantic Action | Touch (Android Phone/Tablet) | Gamepad (Xbox / Android TV / Windows XInput) | Mouse & Keyboard (Windows) |
-| --- | --- | --- | --- |
-| `Select` / `Confirm` | Tap | `[A]` (South) | Left-click / `Enter` |
-| `Back` / Cancel | Back gesture / Back button | `[B]` (East) | `Esc` |
-| `Inspect` card | Long-press card | `[Y]` (North) or Right Stick tilt/press | Right-click |
-| `PlayCard` | Drag card from hand onto board | `[A]` on focused hand card | Drag card or click playable card |
-| `Target` | Tap valid highlighted target | Move focus to target + `[A]` | Left-click highlighted target |
-| `PassPriority` | Tap Pass, or Discard to choose a required discard | `[X]` (West) | `Space` |
-| `AttackAll` | Tap "Attack All" button | Action Bar focus or remapped shortcut | `A` |
-| `NoBlocks` | Tap "No Blocks" button | Action Bar focus or remapped shortcut | `N` |
-| `ToggleFullControl` | Tap Full Control badge | `[VIEW]` (Select) | `F` |
-| `OpenMenu` | Tap Menu icon | `[MENU]` (Start) | `Esc` |
-| `NavigateUp/Down/Left/Right` | Direct tap | D-Pad / Left Stick (0.45 deadzone) | Arrow keys |
-| `CycleZoneNext` / `Prev` | Direct tap on zone | `[RB]` / `[LB]` | `Tab` |
-| `ScrollHandLeft` / `Right` | Swipe hand left / right | `[LT]` / `[RT]` | Mouse wheel scroll |
-| `SelectHandSlot(0..8)` | Tap card in hand | D-Pad Left/Right in Hand zone | Number keys `1`–`9` |
+## Default gamepad controls
 
-## Focus-Based Navigation & Android TV Remotes
+| Control | Use |
+| --- | --- |
+| D-pad or left stick | Move focus. Hold to repeat. Left and right cycle through controls. Up and down move between rows. |
+| A | Select, play the focused card or choose a target |
+| B | Close the current view, go back or open the duel menu |
+| X | Pass priority or choose a required discard. On other screens, follow the prompt. |
+| Y or click right stick | Inspect a card. Press again or use B to close. |
+| LB / RB | In a duel jump between hand, allied field, opposing field and commands. In the collection change pages. |
+| LT / RT | Scroll up or down in steps |
+| Right stick | Scroll smoothly up or down |
+| Click left stick | Show all legal moves in a duel |
+| View | Toggle Auto-pass in a duel or change the deck view |
+| Menu / Start | Settings from Home, duel menu during play, save a copy in the collection |
 
-When `InputMode::Gamepad` is active (or on `LayoutProfile::AndroidTv`), a high-contrast visible focus ring highlights the active `FocusTarget { zone, index }` across five zones: `Hand`, `PlayerBoard`, `OpponentBoard`, `Stack`, and `ActionBar`. Basic Android TV D-pad remotes (Up/Down/Left/Right + Select + Back) can reach every action via the `ActionBar` zone without needing shoulder buttons.
+Under **Settings → Controller**, select an action and press the desired button. Preview both assignments before accepting a swap. Click the right stick to cancel button capture. The D-pad and stick clicks stay fixed. The stick dead zone starts at 45% and can be adjusted from 20% to 80%. Use **Restore defaults** to reset the controls. These settings live in `controller.json` alongside the player save.
 
-## Unified focus navigation (v0.7.1)
+The duel menu starts on **Resume**. Leaving or conceding requires a separate confirmation. Solo opponents wait while the menu is open. LAN matches stay live. Disconnecting a controller keeps the current match open. LAN hosts can be selected from the list or entered with the on-screen number pad.
 
-Every screen renders all interactive controls with a UiAction. Left/Right (D-pad, arrow keys) move to the previous/next control; Up/Down move to the nearest control above or below. Tab and Shift+Tab move one control at a time, and the controller bumpers jump six controls. The left analog stick also moves focus. The focused control has a cyan outline, and the screen scrolls to keep it visible.
+## Touch, keyboard and Android Back
 
-- **Activate:** Xbox A / Enter / Numpad Enter.
-- **Back:** Xbox B / Esc. Closes card inspection first, then the active overlay, then leaves the screen.
-- **Inspect:** Xbox Y / I toggles an enlarged view of the focused card. Tapping a booster card also inspects it.
-- **Scroll:** LT/RT, Page Up/Page Down, mouse wheel, or touch drag.
-- **Match shortcuts:** Space/X pass priority, T attacks with all, N declares no blocks, F toggles Auto-Pass, L opens All Legal Moves, and 1–9 select hand slots. Start moves focus to the Main Menu button.
-- Tutorials and target pickers keep focus inside the open overlay.
+Tap or click a control, or drag a playable hand card onto the battlefield. Use the wheel or a touch drag to scroll. On phones, Pass stays in the centre of the command bar, clear of the system navigation area. Android Back first closes an inspection, tutorial or picker. During normal play it focuses Menu and keeps the duel connected.
 
+Use arrow keys or WASD to move, Tab or Shift+Tab to cycle, Enter to activate, Esc to go back and I to inspect. Page Up and Page Down scroll. During a duel, Space passes, T attacks with all, N declares no blocks, F toggles Auto-pass, L lists legal moves, and 1–9 select hand cards.
 
-## Android match controls
-
-Pass stays centred while you scroll the battlefield. The bar moves inside the available screen when Android changes its navigation area or the device rotates. When a discard is required, tap **Discard** and choose a card.
-
-On a phone, **Back** closes an inspection, tutorial or picker first. During play it focuses **Menu** and keeps the match connected. Tap **Menu** or confirm that selection to leave.
-
-An attack highlights its source card and shows its name. A hit travels to the life badge and shows damage after prevention. Open **Moves** to review the last hits, including with reduced motion enabled. The results screen also keeps the recap.
+An attack highlights its source and shows its name. Damage appears after prevention. Open **Moves** or the results screen to review recent hits, including with reduced motion enabled.

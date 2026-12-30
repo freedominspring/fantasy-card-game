@@ -83,6 +83,7 @@ fn drag_hand(
         return;
     };
     if app.screen != AppScreen::Match
+        || app.match_menu.is_some()
         || app.picker.is_some()
         || app.tutorial_open
         || app.nav.inspecting
@@ -373,16 +374,18 @@ pub(super) struct Command {
 fn animate_controls(
     mut buttons: Query<(
         &Command,
+        Has<navigation::FocusHighlight>,
         &Interaction,
         &mut BackgroundColor,
         &mut BorderColor,
     )>,
 ) {
-    for (button, state, mut bg, mut edge) in &mut buttons {
-        let active = *state != Interaction::None;
+    for (button, focused, state, mut bg, mut edge) in &mut buttons {
+        let active = focused || *state != Interaction::None;
         bg.0 = match state {
             Interaction::Pressed => Color::srgb(0.45, 0.29, 0.10),
             Interaction::Hovered => Color::srgb(0.20, 0.28, 0.36),
+            Interaction::None if focused => button.tint.mix(&SEA, 0.22),
             Interaction::None => button.tint,
         };
         edge.0 = if active || button.on { GOLD } else { TRIM };

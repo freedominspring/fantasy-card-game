@@ -20,6 +20,92 @@ pub(super) fn copy_limit(card: &CardDef) -> u32 {
 }
 
 impl PlayerProfile {
+    fn next_deck_name(&self, prefix: &str) -> String {
+        let names: HashSet<_> = self
+            .saved_decks
+            .iter()
+            .map(|d| d.name.to_ascii_lowercase())
+            .collect();
+        let mut index = self.saved_decks.len() + 1;
+        loop {
+            let candidate = format!("{prefix} {index}");
+            if !names.contains(&candidate.to_ascii_lowercase()) {
+                return candidate;
+            }
+            index += 1;
+        }
+    }
+
+    /// Start a new list and preserve the current draft in the same save.
+    /// Starter lists and existing snapshots are already recoverable.
+    pub fn create_deck(
+        &mut self,
+        db: &CardDatabase,
+        cards: Vec<String>,
+    ) -> Result<Option<String>, String> {
+        if !cards.is_empty() {
+            self.check_deck(db, &cards)?;
+        }
+        let original_count = self.saved_decks.len();
+        if !self.active_deck.is_empty()
+            && !self.starter_decks.contains(&self.active_deck)
+            && !self.saved_decks.iter().any(|d| d.cards == self.active_deck)
+        {
+            self.saved_decks.push(SavedDeck {
+                name: self.next_deck_name("Previous deck"),
+                cards: self.active_deck.clone(),
+            });
+        }
+        let name = if cards.is_empty() {
+            None
+        } else {
+            let name = self.next_deck_name("Deck");
+            self.saved_decks.push(SavedDeck {
+                name: name.clone(),
+                cards: cards.clone(),
+            });
+            Some(name)
+        };
+        if let Err(error) = self.replace_active_deck(cards) {
+            self.saved_decks.truncate(original_count);
+            return Err(error);
+        }
+        Ok(name)
+    }
+
+    /// Validate the incoming card before offering to swap it into a full list.
+    pub(crate) fn check_incoming(&self, db: &CardDatabase, id: &str) -> Result<(), String> {
+        let card = db.get(id).ok_or_else(|| format!("Unknown card {id}"))?;
+        if !card.is_basic_land() {
+            let limit = copy_limit(card);
+            let count = self.deck_count(id) as u32 + 1;
+            if count > limit {
+                return Err(format!("Maximum {limit} copies of {}.", card.name));
+            }
+            self.check_ownership(card, count)?;
+        }
+        Ok(())
+    }
+
+    /// A failed replacement never leaves the user with a 39-card list.
+    pub fn swap_deck_card(
+        &mut self,
+        db: &CardDatabase,
+        old: &str,
+        new: &str,
+    ) -> Result<(), String> {
+        if old == new {
+            return Err("Choose a different card to replace.".into());
+        }
+        self.check_incoming(db, new)?;
+        let mut deck = self.active_deck.clone();
+        *deck
+            .iter_mut()
+            .find(|id| *id == old)
+            .ok_or("Card is no longer in your deck.")? = new.to_owned();
+        self.replace_active_deck(deck)
+    }
+
     fn check_deck_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
         if name.is_empty() || name.chars().any(char::is_control) {
             return Err("Enter a deck name on one line.".into());
@@ -42,14 +128,7 @@ impl PlayerProfile {
         }
         let mut name = name.trim().to_owned();
         if name.is_empty() {
-            let mut index = self.saved_decks.len() + 1;
-            loop {
-                name = format!("Deck {index}");
-                if self.check_deck_name(&name, None).is_ok() {
-                    break;
-                }
-                index += 1;
-            }
+            name = self.next_deck_name("Deck");
         }
         self.check_deck_name(&name, None)?;
         self.saved_decks.push(SavedDeck {
@@ -129,6 +208,17 @@ impl PlayerProfile {
         locked_ids: &HashSet<String>,
         targets: [usize; 4],
     ) -> Result<(), String> {
+        let deck = self.preview_fill(db, factions, locked_ids, targets)?;
+        self.replace_active_deck(deck)
+    }
+
+    pub(crate) fn preview_fill(
+        &self,
+        db: &CardDatabase,
+        factions: &[Faction],
+        locked_ids: &HashSet<String>,
+        targets: [usize; 4],
+    ) -> Result<Vec<String>, String> {
         if targets.iter().any(|&n| n > DECK_SIZE) || targets.iter().sum::<usize>() != DECK_SIZE {
             return Err(format!("Card targets must add up to {DECK_SIZE}."));
         }
@@ -186,7 +276,7 @@ impl PlayerProfile {
                 "Cannot fill this deck. Check locked cards, available cards and faction choices.",
             )?;
         self.check_deck(db, &deck)?;
-        self.replace_active_deck(deck)
+        Ok(deck)
     }
 }
 
@@ -331,6 +421,29 @@ mod tests {
 
     fn database() -> CardDatabase {
         CardDatabase::from_json(include_str!("../../../../data/cards.json")).unwrap()
+    }
+
+    #[test]
+    fn deck_preview_and_failed_creation_or_swap_preserve_existing_cards() {
+        let db = database();
+        let mut profile = PlayerProfile::new_fresh_install(&db, 2026);
+        let before = profile.active_deck.clone();
+        let candidate = profile
+            .preview_fill(&db, &[], &HashSet::new(), DEFAULT_DECK_TARGETS)
+            .unwrap();
+        assert_eq!(profile.active_deck, before);
+        let land = db.basic_land_for(Faction::Ember).unwrap();
+        let old = before.iter().find(|id| **id != land.id).unwrap();
+        profile.swap_deck_card(&db, old, &land.id).unwrap();
+        assert_eq!(profile.active_deck.len(), DECK_SIZE);
+        let changed = profile.active_deck.clone();
+        assert_ne!(changed, before);
+        profile.save_warning = Some("Writing disabled".into());
+        assert!(profile.create_deck(&db, candidate).is_err());
+        assert!(profile.saved_decks.is_empty());
+        assert_eq!(profile.active_deck, changed);
+        assert!(profile.swap_deck_card(&db, &land.id, old).is_err());
+        assert_eq!(profile.active_deck, changed);
     }
 
     #[test]

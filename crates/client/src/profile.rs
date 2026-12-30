@@ -353,17 +353,7 @@ impl PlayerProfile {
                 "Deck full. Remove a card before adding another ({DECK_SIZE} maximum)."
             ));
         }
-        let card = db
-            .get(card_id)
-            .ok_or_else(|| format!("Unknown card {card_id}"))?;
-        let count = self.deck_count(card_id) as u32 + 1;
-        if !card.is_basic_land() {
-            let limit = decks::copy_limit(card);
-            if count > limit {
-                return Err(format!("Maximum {limit} copies of {}.", card.name));
-            }
-            self.check_ownership(card, count)?;
-        }
+        self.check_incoming(db, card_id)?;
         self.active_deck.push(card_id.to_string());
         if let Err(error) = self.save_default() {
             self.active_deck.pop();
