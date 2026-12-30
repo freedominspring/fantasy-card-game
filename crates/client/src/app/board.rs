@@ -177,6 +177,7 @@ enum Piece {
 #[derive(Component)]
 struct Pose {
     piece: Piece,
+    hand_focus: Option<HandFocus>,
     at: Vec2,
     angle: f32,
     order: i32,
@@ -245,8 +246,9 @@ fn animate_cards(
             .0
             .as_ref()
             .filter(|h| matches!(&pose.piece, Piece::Hand(i,_) if *i==h.index));
-        let hot =
-            (focus || interaction.is_some_and(|v| *v != Interaction::None)) && app.picker.is_none();
+        let pointer_over =
+            !app.controller_mode() && interaction.is_some_and(|v| *v != Interaction::None);
+        let hot = (focus || pointer_over) && app.picker.is_none() && app.match_menu.is_none();
         let hover = if hot || held.is_some() { 1. } else { 0. };
         frame.lift += (hover - frame.lift) * blend;
         frame.angle += (pose.angle * (1. - frame.lift) - frame.angle) * blend;
@@ -254,14 +256,16 @@ fn animate_cards(
         let mut angle = frame.angle;
         let mut at = frame.at;
         let hand = matches!(pose.piece, Piece::Hand(..));
-        let mut scale = 1. + frame.lift * if hand { 0.19 } else { 0.1 };
+        let mut scale = 1. + frame.lift * 0.1;
         if let Some(held) = held {
             at = pose.at + held.offset;
             frame.at = at;
             angle = 0.;
+            scale = 1. + frame.lift * 0.19;
         } else {
-            if hand {
-                at.y -= 12. * frame.lift;
+            if let Some(zoom) = pose.hand_focus {
+                at += zoom.offset * frame.lift;
+                scale = 1. + (zoom.scale - 1.) * frame.lift;
             }
             // Launch the opening deal from each player's own draw pile. New
             // draws later in a match have separate event-based choreography.
@@ -671,6 +675,7 @@ fn enemy_hand(b: &mut ChildBuilder, art: &Art, count: usize, l: &Layout) {
             ImageNode::new(art.back.clone()),
             Pose {
                 piece: Piece::Back(i),
+                hand_focus: None,
                 at,
                 angle: -v * 0.16,
                 order: i as i32,
@@ -700,7 +705,59 @@ struct Layout {
     hand_capacity: usize,
 }
 
+#[derive(Clone, Copy)]
+struct HandFocus {
+    offset: Vec2,
+    scale: f32,
+}
+
 impl Layout {
+    fn status_rect(&self) -> Rect {
+        let (y, width, height) = if self.short {
+            (self.field_top - 14., self.w - 352., 15.)
+        } else if self.w < 675. {
+            (self.local_bar + 51., self.w - 4., 34.)
+        } else {
+            (self.local_bar + 8., self.w - 382., 34.)
+        };
+        Rect::from_center_size(
+            Vec2::new(self.w * 0.5, y + height * 0.5),
+            Vec2::new(width, height),
+        )
+    }
+
+    fn hand_width(&self, count: usize) -> f32 {
+        ((self.hand_height - 20.) / 1.4)
+            .min(self.hand_span - count.saturating_sub(1) as f32 * 34.)
+            .max(if self.short { 27. } else { 44. })
+    }
+
+    // Bevy scales from the card centre. Keep the raised card and its
+    // outline clear of the status text, the field and adjacent hand rows.
+    fn hand_focus(&self, row: usize, at: Vec2, size: Vec2) -> HandFocus {
+        let top = self.hand_top + row as f32 * self.hand_height;
+        let ceiling = if row == 0 && !self.short {
+            self.status_rect().max.y
+        } else {
+            top
+        };
+        let area = Rect::new(
+            (self.w - self.hand_span) * 0.5,
+            ceiling,
+            (self.w + self.hand_span) * 0.5,
+            top + self.hand_height,
+        );
+        let room = area.size() - Vec2::splat(12.);
+        let scale = (room / size).min_element().min(1.19);
+        let slack = ((room - size * scale) * 0.5).max(Vec2::ZERO);
+        let center = at + size * 0.5;
+        let target = (center - Vec2::Y * 12.).clamp(area.center() - slack, area.center() + slack);
+        HandFocus {
+            offset: target - center,
+            scale,
+        }
+    }
+
     fn new(w: f32, h: f32, enemy: usize, friendly: usize, hand: usize) -> Self {
         let w = w.floor().max(250.);
         let short = h < 445. && w >= 540.;
@@ -876,9 +933,7 @@ impl Table<'_> {
         }
         for (row, cards) in self.view.my_hand.chunks(l.hand_capacity).enumerate() {
             let count = cards.len();
-            let cw = ((l.hand_height - 20.) / 1.4)
-                .min(l.hand_span - (count - 1) as f32 * 34.)
-                .max(if l.short { 27. } else { 44. });
+            let cw = l.hand_width(count);
             let ch = cw * 1.4;
             let step = fan_step(l.hand_span, cw, count);
             for (i, id) in cards.iter().enumerate() {
@@ -895,6 +950,7 @@ impl Table<'_> {
                 let order = (i as i32).min(24);
                 let pose = Pose {
                     piece: Piece::Hand(index, id.clone()),
+                    hand_focus: Some(l.hand_focus(row, Vec2::new(x, y), Vec2::new(cw, ch))),
                     at: Vec2::new(x, y),
                     order,
                     angle: v * 0.125,
@@ -1033,6 +1089,7 @@ impl Table<'_> {
         let edge = glow.unwrap_or(if p.tapped { TRIM } else { GOLD });
         let pose = Pose {
             piece: Piece::Field(p.id),
+            hand_focus: None,
             at,
             angle: if p.tapped { 0.17 } else { 0. },
             order: 1,
@@ -1213,17 +1270,15 @@ pub(super) fn build_match_ui(
                     0.
                 };
                 crest(board, art, &view, view.viewer, l.local_bar + offset, &l);
-                let (text_y, text_w) = if l.short {
-                    (l.field_top - 14., l.w - 352.)
-                } else if l.w < 675. {
-                    (l.local_bar + 51., l.w - 4.)
-                } else {
-                    (l.local_bar + 8., l.w - 382.)
-                };
-                let text_h = if l.short { 15. } else { 34. };
+                let status_rect = l.status_rect();
                 board
                     .spawn((
-                        slot((l.w - text_w) * 0.5, text_y, text_w, text_h),
+                        slot(
+                            status_rect.min.x,
+                            status_rect.min.y,
+                            status_rect.width(),
+                            status_rect.height(),
+                        ),
                         BackgroundColor(INK.with_alpha(0.76)),
                         BorderRadius::all(Val::Px(10.)),
                         ZIndex(18),
@@ -1277,6 +1332,47 @@ mod tests {
             assert!(board.field_capacity >= 3);
             assert!(board.hand_top > board.local_field);
             assert!(board.h > board.hand_top);
+        }
+    }
+
+    #[test]
+    fn raised_cards_and_focus_rings_fit_above_commands_and_below_status() {
+        for (w, h) in [
+            (304., 490.),
+            (366., 676.),
+            (755., 240.),
+            (880., 410.),
+            (1256., 662.),
+            (1920., 940.),
+        ] {
+            let l = Layout::new(w, h, 2, 2, 20);
+            for count in 1..=l.hand_capacity {
+                let width = l.hand_width(count);
+                let size = Vec2::new(width, width * 1.4);
+                let step = fan_step(l.hand_span, width, count);
+                for row in 0..2 {
+                    let top = l.hand_top + row as f32 * l.hand_height;
+                    for i in 0..count {
+                        let v = fan_offset(i, count);
+                        let at = Vec2::new(
+                            (w - width) * 0.5 + (i as f32 - (count - 1) as f32 * 0.5) * step,
+                            top + 4. + v * v * 10.,
+                        );
+                        let zoom = l.hand_focus(row, at, size);
+                        assert!((1.0..=1.19).contains(&zoom.scale));
+                        let rect = Rect::from_center_size(
+                            at + zoom.offset + size * 0.5,
+                            size * zoom.scale + Vec2::splat(11.),
+                        );
+                        assert!(rect.min.x >= 0. && rect.max.x <= w);
+                        assert!(rect.min.y >= l.status_rect().max.y);
+                        if l.short || row > 0 {
+                            assert!(rect.min.y >= top);
+                        }
+                        assert!(rect.max.y <= top + l.hand_height);
+                    }
+                }
+            }
         }
     }
 
