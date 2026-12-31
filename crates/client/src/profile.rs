@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(not(target_os = "android"))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -158,19 +160,61 @@ impl PlayerProfile {
 
     #[cfg(not(target_os = "android"))]
     pub fn default_save_path() -> Option<PathBuf> {
-        // Preserve paths used by previous releases, including Windows users with HOME set.
-        std::env::var_os("HOME")
-            .filter(|s| !s.is_empty())
-            .map(|home| PathBuf::from(home).join(".fantasy-card-game"))
-            .or_else(|| {
-                std::env::var_os("APPDATA")
+        let resolve = || {
+            #[cfg(windows)]
+            let exe = Some(std::env::current_exe().ok()?);
+            #[cfg(not(windows))]
+            let exe = None::<PathBuf>;
+            let dir = |key| {
+                std::env::var_os(key)
                     .filter(|s| !s.is_empty())
-                    .map(|dir| {
-                        PathBuf::from(dir)
-                            .join("MelodiumHouse")
-                            .join("FantasyCardGame")
-                    })
-            })
+                    .map(PathBuf::from)
+            };
+            Self::desktop_save_path(
+                exe.as_deref(),
+                dir("HOME").as_deref(),
+                dir("APPDATA").as_deref(),
+            )
+        };
+        // Controller settings use this same path. Keep their location fixed
+        // for the session even if Setup repairs or removes the marker.
+        #[cfg(windows)]
+        {
+            static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+            PATH.get_or_init(resolve).clone()
+        }
+        #[cfg(not(windows))]
+        resolve()
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn desktop_save_path(
+        windows_exe: Option<&Path>,
+        home: Option<&Path>,
+        appdata: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if let Some(exe) = windows_exe {
+            // A shortcut can start in any folder. Only trust the marker
+            // beside the executable. An unreadable marker must never let
+            // the second copy overwrite the primary player's collection.
+            match fs::symlink_metadata(exe.with_file_name("second-copy.flag")) {
+                Ok(marker) if marker.is_file() => {
+                    let dir = appdata
+                        .filter(|dir| dir.is_absolute())
+                        .map(|dir| dir.join("MelodiumHouse").join("FantasyCardGameSecondCopy"))
+                        .or_else(|| {
+                            home.filter(|dir| dir.is_absolute())
+                                .map(|dir| dir.join(".fantasy-card-game-second"))
+                        })?;
+                    return Some(dir.join("profile.json"));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => return None,
+            }
+        }
+        // Preserve existing saves, including Windows players with HOME set.
+        home.map(|dir| dir.join(".fantasy-card-game"))
+            .or_else(|| appdata.map(|dir| dir.join("MelodiumHouse").join("FantasyCardGame")))
             .map(|dir| dir.join("profile.json"))
     }
 
@@ -459,6 +503,59 @@ mod tests {
         std::env::temp_dir()
             .join(format!("fcg-{}-{nonce}", std::process::id()))
             .join("profile.json")
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn second_copy_uses_a_distinct_profile_and_controller_directory() {
+        let db = CardDatabase::from_json(include_str!("../../../data/cards.json")).unwrap();
+        let root = test_path().parent().unwrap().to_owned();
+        let appdata = root.join("Roaming");
+        let home = root.join("Home");
+        let main = root.join("Primary").join("fantasy-card-game.exe");
+        let second = root.join("Second Copy").join("fantasy-card-game.exe");
+        let marker = second.with_file_name("second-copy.flag");
+        fs::create_dir_all(main.parent().unwrap()).unwrap();
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        fs::write(&marker, []).unwrap();
+        let locate = |exe: &Path| PlayerProfile::desktop_save_path(Some(exe), None, Some(&appdata));
+        let primary = locate(&main).unwrap();
+        let separate = locate(&second).unwrap();
+        assert_eq!(
+            primary,
+            appdata.join("MelodiumHouse/FantasyCardGame/profile.json")
+        );
+        assert_eq!(
+            separate,
+            appdata.join("MelodiumHouse/FantasyCardGameSecondCopy/profile.json")
+        );
+        assert_eq!(
+            PlayerProfile::desktop_save_path(Some(&main), Some(&home), Some(&appdata)),
+            Some(home.join(".fantasy-card-game/profile.json"))
+        );
+        assert_eq!(
+            PlayerProfile::desktop_save_path(Some(&second), Some(&home), Some(&appdata)),
+            Some(separate.clone())
+        );
+        assert_eq!(
+            PlayerProfile::desktop_save_path(Some(&second), Some(&home), None),
+            Some(home.join(".fantasy-card-game-second/profile.json"))
+        );
+        PlayerProfile::load_at(&db, primary.clone(), 11);
+        let original = fs::read(&primary).unwrap();
+        fs::write(primary.with_file_name("controller.json"), b"primary").unwrap();
+        let other = PlayerProfile::load_at(&db, separate.clone(), 22);
+        assert_eq!(other.first_install_seed, 22);
+        assert!(!separate.with_file_name("controller.json").exists());
+        assert_eq!(fs::read(&primary).unwrap(), original);
+
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert!(
+            locate(&second).is_none(),
+            "ambiguous marker must disable saving"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

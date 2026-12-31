@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.2] - 2026-12-31
+
+- Added a Windows setup wizard with in-place upgrades, offline repair, feature changes, uninstall and separate desktop and Start menu options.
+- Added a second installation with its own profile, shortcuts, maintenance tools and Windows registration. Removing either copy keeps both sets of saves.
+- Setup can install a ZIP of the matching source code. Extract it outside the game folder before editing.
+- Added a direct setup EXE alongside the setup ZIP and Android APK. Windows release checks exercise installation, source contents, repair and independent removal.
+- Update both devices to 0.8.2 for LAN play.
+
 ## [0.8.1] - 2026-12-30
 
 - Fixed a stall on the rival's turn when Pass was the only legal move during combat. Auto-pass starts on. Turn it off to step through every response.
