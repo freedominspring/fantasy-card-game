@@ -171,14 +171,14 @@ SectionEnd
 Section "Desktop shortcut" Desktop
     ${If} $mode != "uninstall"
         SetOutPath "$INSTDIR"
-        CreateShortCut "$DESKTOP\$displayName.lnk" "$INSTDIR\${EXE}"
+        CreateShortCut "$DESKTOP\$displayName.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
     ${EndIf}
 SectionEnd
 
 Section "Start menu shortcut" StartMenu
     ${If} $mode != "uninstall"
         SetOutPath "$INSTDIR"
-        CreateShortCut "$SMPROGRAMS\$displayName.lnk" "$INSTDIR\${EXE}"
+        CreateShortCut "$SMPROGRAMS\$displayName.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
     ${EndIf}
 SectionEnd
 

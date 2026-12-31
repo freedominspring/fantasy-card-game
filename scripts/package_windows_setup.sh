@@ -69,7 +69,7 @@ patterns = (
     "android/AndroidManifest.xml", "art/*.md", "art/*.mjs", "art/package.json",
     "art/package-lock.json", "art/SHA256SUMS", "crates/*/Cargo.toml", "crates/*/build.rs",
     "crates/*/src/**/*.rs", "crates/client/ui/*.ttf", "crates/client/ui/OFL-*.txt",
-    "crates/client/ui/*.webp", "crates/client/ui/*.png", "data/cards.json",
+    "crates/client/ui/game.ico", "crates/client/ui/*.webp", "crates/client/ui/*.png", "data/cards.json",
     "data/credits.json", "data/sfx.json", "docs/*.md", "scripts/*.sh", "scripts/*.ps1",
     "scripts/*.mjs", "scripts/*.nsi",
 )

@@ -112,11 +112,48 @@ pub fn run_app(form_factor: DeviceFormFactor, win_size: Option<(f32, f32)>) {
     board::install(&mut game);
     cinematics::install(&mut game);
     celebration::install(&mut game);
+    #[cfg(windows)]
+    game.add_systems(Update, set_windows_icons);
     game.run();
+}
+
+#[cfg(windows)]
+fn windows_icon(size: f64, scale: f64) -> Result<winit::window::Icon, winit::window::BadIcon> {
+    use winit::platform::windows::IconExtWindows;
+    let pixels = (size * scale).round() as u32;
+    winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(pixels, pixels)))
+}
+
+// Ask Windows for the appropriate resolutions when moving between monitors.
+#[cfg(windows)]
+fn set_windows_icons(
+    windows: NonSend<bevy::winit::WinitWindows>,
+    mut created: EventReader<bevy::window::WindowCreated>,
+    mut rescaled: EventReader<bevy::window::WindowScaleFactorChanged>,
+) {
+    use winit::platform::windows::WindowExtWindows;
+
+    let new = created.read().map(|event| event.window);
+    let resized = rescaled.read().map(|event| event.window);
+    for entity in new.chain(resized) {
+        let Some(window) = windows.get_window(entity) else {
+            continue;
+        };
+        let scale = window.scale_factor();
+        if let Ok(small) = windows_icon(16., scale) {
+            window.set_window_icon(Some(small));
+        }
+        if let Ok(large) = windows_icon(32., scale) {
+            window.set_taskbar_icon(Some(large));
+        }
+    }
 }
 
 /// Exercise core game flows without a GPU or window.
 pub fn run_headless_smoke_test() {
+    #[cfg(windows)]
+    windows_icon(32., 1.).expect("Windows executable must contain its application icon");
+
     let db = CardDatabase::from_json(CARDS_JSON).expect("cards.json must load");
     let credits = CreditsData::load_default();
     let bank = SfxBank::load_default();
