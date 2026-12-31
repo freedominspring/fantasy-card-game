@@ -6,7 +6,7 @@ An **offline-first, cross-platform (Windows & Android / Android TV) fantasy trad
 
 ## Animated table
 
-Version 0.8.1 uses Bevy to animate the hand, battlefield, spells, combat, pack reveals and match results. Rotate a phone during a match or resize the desktop window. Portrait and landscape use separate table paintings and the same live match.
+Version 0.8.2 uses Bevy to animate the hand, battlefield, spells, combat, pack reveals and match results. Rotate a phone during a match or resize the desktop window. Portrait and landscape use separate table paintings and the same live match.
 
 - Tap or click a hand card to play it. You can also drag it upward to play. Pull it sideways or downward to cancel.
 - Hold a hand card still for about half a second and release to inspect it. Keyboard and gamepad users can press I or Y on a focused card.
@@ -20,7 +20,7 @@ The menu, board and typefaces are embedded in the client. The [card pack](art/RE
 Open [GitHub Releases](https://github.com/freedominspring/fantasy-card-game/releases) and choose the newest test build. Back up existing saves before updating.
 
 - **Android ARM64** — install the file ending in `-android.apk`.
-- **Windows x64 installer** — extract `-windows-setup.zip` and run `FantasyCardGame-Setup.exe`. To update, close the game and run setup again under the same Windows account. Setup reuses your registered installation folder and keeps your profile separate.
+- **Windows x64 installer** — download `FantasyCardGame-Setup.exe` directly or extract it from `-windows-setup.zip`. Close the game, run Setup under your usual Windows account and choose **Main copy → Upgrade** to keep your current installation. For repair, optional source code, a second copy with its own saves, or removal, see the [Windows setup guide](docs/WINDOWS_SETUP.md).
 - **Windows x64 portable** — extract the entire `-windows-x64.zip` and run `fantasy-card-game.exe`.
 
 Each includes all 1,000 cards. The separate `-cards.zip` is for source builds. Verify downloads against `SHA256SUMS.txt`. Use matching builds for LAN play. These pre-releases use an Android test key and an unsigned Windows installer. Android can reject an update from an older signing key. Uninstalling may erase progress.

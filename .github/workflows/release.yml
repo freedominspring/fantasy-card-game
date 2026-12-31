@@ -15,6 +15,8 @@ on:
       - 'art/*.mjs'
       - 'art/package*.json'
       - art/SHA256SUMS
+      - 'scripts/**'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions:
@@ -136,20 +138,19 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: game-packages
-      - name: Verify the installer and launch the installed game
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: source
+      - name: Verify setup, maintenance, source and independent copies
         env:
+          FCG_TEST_RUNNER: ${{ runner.environment }}
           EXPECTED_SHA: ${{ needs.desktop.outputs.executable_sha }}
         shell: pwsh
         run: |
           Expand-Archive -Path '*-windows-setup.zip' -DestinationPath setup
-          $install = Start-Process -FilePath '.\setup\FantasyCardGame-Setup.exe' -ArgumentList '/S' -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "Setup failed with exit code $($install.ExitCode)" }
-          $game = Join-Path $env:LOCALAPPDATA 'Programs\Melodium House\Fantasy Card Game'
-          Set-Location -LiteralPath $game
-          if ((Get-FileHash -LiteralPath 'fantasy-card-game.exe' -Algorithm SHA256).Hash -ne $env:EXPECTED_SHA) { throw 'Unexpected game executable' }
-          if ((Get-ChildItem 'assets\cards' -Filter '*.webp' -File).Count -ne 1000) { throw 'Incomplete card pack' }
-          & '.\fantasy-card-game.exe' --smoke-test
-          if ($LASTEXITCODE -ne 0) { throw "Smoke test failed with exit code $LASTEXITCODE" }
+          $exe = (Resolve-Path '.\setup\FantasyCardGame-Setup.exe').Path
+          ./source/scripts/test_windows_setup.ps1 -SetupPath $exe -ExpectedSha $env:EXPECTED_SHA -SourceRoot (Resolve-Path './source').Path
 
   release:
     needs: windows
@@ -198,12 +199,18 @@ jobs:
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-build\.[0-9]+$ ]]
           files=("$apk" "$prefix-windows-setup.zip" "$prefix-windows-x64.zip" "$prefix-cards.zip")
           for file in "${files[@]}"; do test -s "$file"; unzip -tq "$file"; done
+          # Publish the exact installer exercised by the Windows runner.
+          unzip -p "$prefix-windows-setup.zip" FantasyCardGame-Setup.exe > FantasyCardGame-Setup.exe
+          test -s FantasyCardGame-Setup.exe
+          files+=(FantasyCardGame-Setup.exe)
           sha256sum "${files[@]}" > SHA256SUMS.txt
           cat > notes.md <<EOF
           Test build from $GITHUB_SHA. Back up saves before installing. Use the same build on both devices for LAN play.
 
           * Android ARM64 — install the test-signed APK.
-          * Windows x64 — extract the setup ZIP and run FantasyCardGame-Setup.exe, or extract the portable x64 ZIP and run fantasy-card-game.exe.
+          * [Download Windows Setup](https://github.com/$GH_REPO/releases/download/$tag/FantasyCardGame-Setup.exe) — close the game, run the installer and choose Upgrade for your main copy. The setup ZIP contains the same file.
+          * Setup can repair, modify or remove either installation. The optional second copy keeps its own saves. Select Source code archive to install the project files.
+          * Windows portable — extract the x64 ZIP and run fantasy-card-game.exe.
           * All 1,000 card faces are included. The separate cards ZIP is for source builds.
           EOF
           # GitHub can give a draft a temporary untagged-* name. Find it by

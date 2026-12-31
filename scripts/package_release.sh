@@ -70,6 +70,8 @@ EOF
 
 echo "Building offline Windows installer"
 ./scripts/package_windows_setup.sh "$STAGE/$PREFIX-windows-x64.zip" "$STAGE/$PREFIX-windows-setup.zip"
+unzip -p "$STAGE/$PREFIX-windows-setup.zip" FantasyCardGame-Setup.exe > "$STAGE/FantasyCardGame-Setup.exe"
+test -s "$STAGE/FantasyCardGame-Setup.exe"
 
 echo "Building Android arm64"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android34-clang"
@@ -123,7 +125,7 @@ for suffix in ("-windows-x64.zip", "-android.apk", "-cards.zip"):
 PY
 (
     cd "$STAGE"
-    files=("$PREFIX-android.apk" "$PREFIX-windows-setup.zip" "$PREFIX-windows-x64.zip" "$PREFIX-cards.zip")
+    files=("$PREFIX-android.apk" "$PREFIX-windows-setup.zip" "$PREFIX-windows-x64.zip" "$PREFIX-cards.zip" FantasyCardGame-Setup.exe)
     sha256sum "${files[@]}" > SHA256SUMS.txt
     mv "${files[@]}" SHA256SUMS.txt "$OUT_DIR/"
 )
