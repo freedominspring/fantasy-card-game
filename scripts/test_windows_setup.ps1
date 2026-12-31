@@ -109,7 +109,8 @@ Assert-Absent $otherKey, "$other\$exe", "$other\second-copy.flag", "$other\Maint
     "$other\Uninstall.exe", "$desktop\$second.lnk", "$programs\$second.lnk"
 Assert-Installed $game $key
 Assert-Source
-Invoke-Setup '/UNINSTALL'
+$maintenance = Start-Process -FilePath "$game\Maintenance.exe" -ArgumentList '/S', '/UNINSTALL' -Wait -PassThru
+if ($maintenance.ExitCode -ne 0) { throw "Maintenance returned $($maintenance.ExitCode) on uninstall" }
 Assert-Absent $key, "$game\$exe", "$game\Maintenance.exe", "$game\Uninstall.exe",
     $archive, "$desktop\$main.lnk", "$programs\$main.lnk"
 foreach ($folder in $game, $other) {
