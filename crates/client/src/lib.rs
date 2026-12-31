@@ -3,7 +3,7 @@
 //! Provides:
 //! - Unified Touch + Xbox/Android Gamepad (`gilrs`) + Mouse & Keyboard `InputRouter` (`input.rs`)
 //! - Responsive Portrait, Landscape, Android TV, and Desktop `LayoutSpec` (`layout.rs`)
-//! - Exhaustive 100%-coverage `GameEvent` -> Animation (`anim.rs`) & Procedural SFX (`audio.rs`)
+//! - Exhaustive 100%-coverage `GameEvent` -> Animation (`anim.rs`) & Recorded SFX (`audio.rs`)
 //! - Data-driven Credits screen (`credits.rs`, `data/credits.json`)
 //! - Victory/Defeat/Draw + `MatchStats` screen state (`screens.rs`)
 //! - Bevy 0.15 graphical binary (`--features gui --bin fantasy-card-game`)
@@ -74,7 +74,7 @@ impl ClientFrameState {
         }
     }
 
-    /// Synchronize highlights, auto-tap preview, drained animation events, and procedural SFX queue.
+    /// Synchronize highlights, auto-tap preview, drained animation events, and the SFX queue.
     pub fn sync_from_engine(
         &mut self,
         db: &CardDatabase,
@@ -159,7 +159,7 @@ mod tests {
                 ev
             );
 
-            // Verify every faction flavor maps to a real, non-silent procedural SFX in data/sfx.json
+            // Verify every faction flavor maps to a real, recorded effect in data/sfx.json
             for faction in [
                 None,
                 Some(Faction::Verdant),
@@ -170,13 +170,13 @@ mod tests {
                 Some(Faction::Colorless),
             ] {
                 let sfx_key = event_to_sfx(ev, faction);
-                let wav = bank.synthesize_wav(sfx_key).unwrap_or_else(|| {
+                let wav = bank.wav(sfx_key).unwrap_or_else(|| {
                     panic!(
                         "SFX key '{}' for event {:?} (faction {:?}) missing in data/sfx.json",
                         sfx_key, ev, faction
                     )
                 });
-                assert!(wav.len() > 44, "Synthesized WAV for '{}' is empty", sfx_key);
+                assert!(wav.len() > 44, "Embedded WAV for '{}' is empty", sfx_key);
             }
         }
 

@@ -56,12 +56,7 @@ impl GameAppState {
                 rewards.len()
             )
         };
-        if gained > 0 {
-            self.pending_sfx.push("booster_earned".into());
-        }
-        if self.profile.progress.level > level_before {
-            self.pending_sfx.push("level_up".into());
-        }
+        self.reward_sounds(level_before, packs);
         ProgressionSnapshot {
             xp_earned,
             level_before,
@@ -70,6 +65,15 @@ impl GameAppState {
             xp_for_next_level: xp_for_level(self.profile.progress.level),
             booster_timer_secs: self.profile.booster_timer_secs(),
             booster_target_secs: BOOSTER_INTERVAL_SECS,
+        }
+    }
+
+    fn reward_sounds(&mut self, previous_level: u32, previous_packs: u32) {
+        if self.profile.total_pending_boosters() > previous_packs {
+            self.pending_sfx.push("booster_earned".into());
+        }
+        if self.profile.progress.level > previous_level {
+            self.pending_sfx.push("level_up".into());
         }
     }
 
@@ -92,9 +96,12 @@ impl GameAppState {
         if xp == 0 && shards == 0 {
             return;
         }
+        let level = self.profile.progress.level;
+        let packs = self.profile.total_pending_boosters();
         self.profile.progress.add_xp(xp);
         self.profile.progress.cosmetic_shards += shards;
         self.profile.claim_progression_rewards(&self.db);
+        self.reward_sounds(level, packs);
         self.status_banner = format!("Claimed {xp} XP and {shards} cosmetic shards.");
         self.persist();
         self.dirty = true;

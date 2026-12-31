@@ -20,7 +20,6 @@ use crate::screens::{
     AppScreen, BoosterScreenState, CampaignScreenState, CollectionScreenState, LanLobbyUiState,
     LanTradeUiState, MatchMode, VictoryButton, VictoryScreenState,
 };
-use bevy::audio::{AudioPlayer, AudioSource, PlaybackSettings, Volume};
 use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
 use fcg_ai::{choose_action, Difficulty, MctsConfig};
@@ -44,6 +43,7 @@ mod cinematics;
 mod console;
 mod decks;
 mod lan;
+mod mixer;
 mod navigation;
 mod pad_settings;
 mod rewards;
@@ -112,6 +112,7 @@ pub fn run_app(form_factor: DeviceFormFactor, win_size: Option<(f32, f32)>) {
     board::install(&mut game);
     cinematics::install(&mut game);
     celebration::install(&mut game);
+    mixer::install(&mut game);
     #[cfg(windows)]
     game.add_systems(Update, set_windows_icons);
     game.run();
@@ -193,11 +194,11 @@ pub fn run_headless_smoke_test() {
         ProgressionSnapshot::default(),
     );
 
-    // 4. Verify layouts, procedural SFX, supply badge, and LAN runtime version identity
+    // 4. Verify layouts, embedded SFX, supply badge, and LAN runtime version identity
     let l_port = LayoutSpec::compute(1080, 2400, DeviceFormFactor::Handheld);
     let l_land = LayoutSpec::compute(2400, 1080, DeviceFormFactor::Handheld);
     let l_tv = LayoutSpec::compute(1920, 1080, DeviceFormFactor::AndroidTv);
-    let wav = bank.synthesize_wav("victory_fanfare").expect("fanfare wav");
+    let wav = bank.wav("victory_fanfare").expect("fanfare wav");
     let lan = LanRuntime::new(CARDS_JSON, &profile.device_id);
     let supply_label = profile.format_supply_badge(db.get("0001").unwrap());
 
@@ -552,33 +553,33 @@ impl GameAppState {
         // frame that produced it.
         self.auto_pass_cooldown = 0.5;
         if let Some(state) = &mut self.match_state {
-            let evs = state.drain_events();
+            let events = state.drain_events();
+            // A rejected LAN request can send a snapshot without a new
+            // action. Its previous player_hits must not play again.
+            if events.is_empty() {
+                return;
+            }
             let hits = state.player_hits.clone();
-            let mut combat_loss = false;
-            for ev in evs {
-                if matches!(ev, GameEvent::MatchEnded { .. }) {
-                    continue;
-                }
-                let faction = infer_faction(&self.db, &ev);
-                self.pending_sfx
-                    .push(event_to_sfx(&ev, faction).to_string());
-                // Player damage and its adjacent life change have a single,
-                // source-aware animation. Retain both original sound events.
-                if !hits.is_empty()
-                    && matches!(
-                        ev,
-                        GameEvent::DamageDealt {
-                            target_player: Some(_),
-                            is_combat: true,
-                            ..
-                        }
-                    )
+            let mut events = events.into_iter().peekable();
+            while let Some(ev) = events.next() {
+                if let GameEvent::DamageDealt {
+                    target_player: Some(target),
+                    amount,
+                    is_combat,
+                    ..
+                } = ev
                 {
-                    combat_loss = true;
-                    continue;
-                }
-                if std::mem::take(&mut combat_loss) && matches!(ev, GameEvent::LifeChanged { .. }) {
-                    continue;
+                    // Damage and its adjacent life change share one number and
+                    // sound. Preserve independent costs, healing and life loss.
+                    events.next_if(|next| {
+                        matches!(next,
+                            GameEvent::LifeChanged { player, delta, .. }
+                                if *player == target && *delta < 0 && delta.unsigned_abs() == amount
+                        )
+                    });
+                    if is_combat && !hits.is_empty() {
+                        continue;
+                    }
                 }
                 cinematics::enqueue(self, &ev);
             }
@@ -593,16 +594,6 @@ impl GameAppState {
             PlayerId::P0
         }
     }
-}
-
-fn infer_faction(db: &CardDatabase, ev: &GameEvent) -> Option<Faction> {
-    let cid = match ev {
-        GameEvent::StackPushed { card_id, .. }
-        | GameEvent::StackResolved { card_id, .. }
-        | GameEvent::PermanentEnteredPlay { card_id, .. } => Some(card_id.as_str()),
-        _ => None,
-    }?;
-    db.get(cid)?.factions.first().copied()
 }
 
 #[derive(Component)]
@@ -1455,10 +1446,10 @@ fn handle_ui_button_clicks(
         if !matches!(action, UiAction::Deck(_)) {
             app.collection_ui.confirmation = None;
         }
-        if !pointer
-            && app.controller_mode()
-            && !matches!(action, UiAction::PassPriority | UiAction::PlayHandCard(_))
-        {
+        if !matches!(
+            action,
+            UiAction::PassPriority | UiAction::PlayHandCard(_) | UiAction::Numpad(_)
+        ) {
             app.pending_sfx.push("ui_click".into());
         }
         let action = &action;
@@ -1664,6 +1655,7 @@ fn handle_ui_button_clicks(
                 let app_ref = &mut *app;
                 match app_ref.profile.add_card_to_deck(&app_ref.db, &id) {
                     Ok(()) => {
+                        app.pending_sfx.push("card_move".into());
                         app.collection_ui.status_message = format!("Added #{} to active deck.", id)
                     }
                     Err(e) => app.collection_ui.status_message = e,
@@ -1672,6 +1664,7 @@ fn handle_ui_button_clicks(
             }
             UiAction::RemoveCardFromDeck(id) => {
                 if app.profile.remove_card_from_deck(&id) {
+                    app.pending_sfx.push("card_move".into());
                     if app.profile.deck_count(&id) == 0 {
                         app.collection_ui.locked_ids.remove(&id);
                     }
@@ -1687,6 +1680,7 @@ fn handle_ui_button_clicks(
             // Boosters
             UiAction::CrackBoosterPack => {
                 let seed = app.ai_rng.next_u64();
+                let level = app.profile.progress.level;
                 let app_ref = &mut *app;
                 match app_ref.profile.open_next_booster(&app_ref.db, seed) {
                     Ok(cards) => {
@@ -1699,7 +1693,10 @@ fn handle_ui_button_clicks(
                             )
                         };
                         app.booster_ui.last_opened_cards = cards;
-                        app.pending_sfx.push("victory_fanfare".into());
+                        app.pending_sfx.push("booster_open".into());
+                        if app.profile.progress.level > level {
+                            app.pending_sfx.push("level_up".into());
+                        }
                     }
                     Err(e) => app.booster_ui.status_message = e,
                 }
@@ -1888,13 +1885,7 @@ fn handle_ui_button_clicks(
     }
 }
 
-fn step_ai_lan_and_events(
-    time: Res<Time>,
-    mut commands: Commands,
-    mut audio_assets: ResMut<Assets<AudioSource>>,
-    windows: Query<&Window>,
-    mut app: ResMut<GameAppState>,
-) {
+fn step_ai_lan_and_events(time: Res<Time>, windows: Query<&Window>, mut app: ResMut<GameAppState>) {
     let dt = time.delta_secs();
 
     if let Some(vs) = &mut app.victory_state {
@@ -1925,21 +1916,6 @@ fn step_ai_lan_and_events(
             && matches!(app.match_mode, MatchMode::LanHost | MatchMode::LanGuest))
     {
         app.poll_lan();
-    }
-
-    // Play pending procedural SFX through Bevy Audio
-    let gain = app.audio_settings.effective_sfx_gain();
-    let pending: Vec<String> = std::mem::take(&mut app.pending_sfx);
-    if gain > 0.001 {
-        for key in pending.into_iter().take(4) {
-            if let Some(wav) = app.sfx_bank.synthesize_wav(&key) {
-                let handle = audio_assets.add(AudioSource { bytes: wav.into() });
-                commands.spawn((
-                    AudioPlayer::new(handle),
-                    PlaybackSettings::DESPAWN.with_volume(Volume::new(gain)),
-                ));
-            }
-        }
     }
 
     // Let the player see the impact of each move before the next automated action.

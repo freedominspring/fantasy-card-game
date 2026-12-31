@@ -146,6 +146,7 @@ impl GameAppState {
             }
         } else if self.lan.guest_view.is_none() {
             self.status_banner = "LAN duel. You are player 2.".into();
+            self.pending_sfx.push("turn_start".into());
         }
         cinematics::guest_update(self, &view);
         self.auto_pass_cooldown = 0.5;
@@ -482,9 +483,12 @@ impl GameAppState {
                 &pending.received,
                 &pending.host_id,
             ) {
-                Ok((received, sent)) => self.return_to_lobby(format!(
-                    "Recovered trade. Sent {sent}, received {received}."
-                )),
+                Ok((received, sent)) => {
+                    self.return_to_lobby(format!(
+                        "Recovered trade. Sent {sent}, received {received}."
+                    ));
+                    self.pending_sfx.push("trade_complete".into());
+                }
                 Err(error) => self.leave_lan(error),
             }
         } else if self.clear_guest_prepare() {
@@ -523,7 +527,7 @@ impl GameAppState {
                 self.return_to_lobby(format!(
                     "Trade complete. Sent {sent}, received {received}.{deck}"
                 ));
-                self.pending_sfx.push("victory_fanfare".into());
+                self.pending_sfx.push("trade_complete".into());
             }
             Err(error) if self.lan.is_host => self.abort_trade(error),
             Err(error) => self.leave_lan(error),

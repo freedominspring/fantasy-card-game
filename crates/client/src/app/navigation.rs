@@ -449,7 +449,7 @@ pub(super) fn handle(app: &mut GameAppState, input: SemanticUiAction, controls: 
                 let next = zone
                     .or_else(|| vertical.and_then(|down| spatial(controls, i, down)))
                     .unwrap_or_else(|| (i as isize + delta).rem_euclid(len) as usize);
-                if i != next && app.controller_mode() {
+                if i != next {
                     app.pending_sfx.push("ui_move".into());
                 }
                 set_focus(app, controls, next);

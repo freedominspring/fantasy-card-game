@@ -14,3 +14,6 @@
 # Compile small client textures into the binaries even in source archives without LFS.
 crates/client/ui/*.webp -filter -diff -merge -text
 crates/client/ui/*.png -filter -diff -merge -text
+
+# The offline bank must also build from a plain GitHub source archive.
+data/sfx/*.wav -filter -diff -merge -text

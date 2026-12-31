@@ -95,11 +95,33 @@ fn flip(slot: usize, t: f32) -> f32 {
     ease((t - 0.64 - slot as f32 * 0.094) / 0.39)
 }
 
+// Follow the pack clock, not the lifetime of a face texture. Accent every
+// fifth flip in the fan and give the best rare pull its own chime.
+fn reveal_sound(app: &GameAppState, previous: f32, now: f32) -> Option<&'static str> {
+    let cards = &app.booster_ui.last_opened_cards;
+    let revealed = |slot| flip(slot, previous) < 0.5 && flip(slot, now) >= 0.5;
+    if let Some((slot, _)) = cards
+        .iter()
+        .enumerate()
+        .filter_map(|(i, instance)| Some((i, app.db.get(&instance.card_id)?.rarity)))
+        .filter(|&(_, rarity)| rarity >= Rarity::Renowned)
+        .max_by_key(|&(_, rarity)| rarity)
+    {
+        if revealed(slot) {
+            return Some("trigger_glow");
+        }
+    }
+    (0..cards.len())
+        .step_by(5)
+        .any(revealed)
+        .then_some("card_draw")
+}
+
 // Each motion is attached to a single UI node, including its optional texture.
 #[allow(clippy::type_complexity)]
 fn animate(
     time: Res<Time>,
-    app: Res<GameAppState>,
+    mut app: ResMut<GameAppState>,
     mut clock: Local<Clock>,
     mut nodes: Query<(
         Ref<Motion>,
@@ -114,7 +136,8 @@ fn animate(
         .last_opened_cards
         .first()
         .map(|card| card.serial.as_str());
-    let settled = clock.elapsed >= 2.7;
+    let previous = clock.elapsed;
+    let settled = previous >= 2.7;
     let still = app.reduced_motion;
     let t = clock.advance(app.screen, serial, time.delta_secs(), still);
     if !matches!(
@@ -122,6 +145,11 @@ fn animate(
         AppScreen::BoosterOpening | AppScreen::VictorySummary
     ) {
         return;
+    }
+    if app.screen == AppScreen::BoosterOpening && !settled && t < SETTLED {
+        if let Some(sound) = reveal_sound(&app, previous, t) {
+            app.pending_sfx.push(sound.into());
+        }
     }
     for (motion, mut node, mut tr, mut visible, image) in &mut nodes {
         // Leave completed tracks untouched. This avoids a permanent layout pass on phones.
@@ -959,10 +987,9 @@ mod tests {
         let mut state = GameAppState::new(DeviceFormFactor::Handheld, 360, 800);
         state.screen = AppScreen::BoosterOpening;
         state.reduced_motion = false;
-        state
-            .booster_ui
-            .last_opened_cards
-            .push(state.profile.collection.owned[0].clone());
+        let mut rare = state.profile.collection.owned[0].clone();
+        rare.card_id = "0003".into();
+        state.booster_ui.last_opened_cards.push(rare);
         let mut game = App::new();
         game.insert_resource(state)
             .insert_resource(Time::<()>::default());
@@ -997,6 +1024,10 @@ mod tests {
         assert_eq!(
             game.world().get::<Visibility>(replacement),
             Some(&Visibility::Hidden)
+        );
+        assert_eq!(
+            game.world().resource::<GameAppState>().pending_sfx,
+            ["trigger_glow"]
         );
     }
 

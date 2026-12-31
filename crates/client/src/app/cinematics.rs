@@ -34,6 +34,8 @@ struct Cue {
     tint: Color,
     duration: f32,
     delay: f32,
+    // A single cue owns the sound, even when its animation has many parts.
+    sound: Option<&'static str>,
 }
 
 const GOLD: Color = Color::srgb(1., 0.76, 0.32);
@@ -41,6 +43,7 @@ const BLUE: Color = Color::srgb(0.34, 0.83, 1.);
 const FIRE: Color = Color::srgb(1., 0.37, 0.17);
 const MINT: Color = Color::srgb(0.32, 1., 0.67);
 const AMETHYST: Color = Color::srgb(0.76, 0.47, 1.);
+const LUNGE_START: f32 = 0.44;
 const MAX_PENDING: usize = 32;
 const MAX_PARTS: usize = 240;
 
@@ -123,17 +126,58 @@ fn cue(kind: Kind, from: Spot, to: Spot, tint: Color, duration: f32) -> Cue {
         damage: None,
         text: String::new(),
         delay: 0.,
+        sound: None,
     }
+}
+
+// The results screen replaces the board immediately on lethal damage.
+fn skip_motion(app: &GameAppState) -> bool {
+    app.reduced_motion
+        || app.screen == AppScreen::VictorySummary
+        || app.match_state.as_ref().is_some_and(GameState::is_over)
 }
 
 pub(super) fn enqueue(app: &mut GameAppState, ev: &GameEvent) {
     use GameEvent::*;
     use Spot::*;
-    if app.reduced_motion {
+    // Damage attribution is metadata. Rewards and the local player's result
+    // are announced separately, including on a guest's final snapshot.
+    if matches!(
+        ev,
+        DamageAttributed { .. }
+            | TradeCompleted { .. }
+            | LevelUp { .. }
+            | BoosterOpened { .. }
+            | MatchEnded { .. }
+    ) {
         return;
     }
-    let me = app.local_actor();
+    let immediate = skip_motion(app);
     let spec = event_to_animation(ev);
+    let mut sound = None;
+    // A blocker can die in the same action as its declaration, so its sound
+    // cannot depend on a surviving face. Attackers have individual cues below.
+    if !matches!(ev, CombatDeclared { blockers, .. } if blockers.is_empty()) {
+        let key = event_to_sfx(ev, crate::infer_event_faction(&app.db, ev));
+        if immediate {
+            app.pending_sfx.push(key.into());
+            return;
+        }
+        if matches!(
+            spec.kind,
+            Kind::LandDrop
+                | Kind::SummonBurst
+                | Kind::ShatterFade
+                | Kind::ImpactShake
+                | Kind::EquipSnap
+                | Kind::CounterFizzle
+        ) {
+            sound = Some(key);
+        } else {
+            app.pending_sfx.push(key.into());
+        }
+    }
+    let me = app.local_actor();
     let mut c = cue(
         spec.kind,
         Middle,
@@ -141,6 +185,7 @@ pub(super) fn enqueue(app: &mut GameAppState, ev: &GameEvent) {
         GOLD,
         (spec.duration_secs * 2.).max(0.42),
     );
+    c.sound = sound;
     match ev {
         CardDrawn { player, card_id } => {
             c.from = Deck(*player);
@@ -205,10 +250,7 @@ pub(super) fn enqueue(app: &mut GameAppState, ev: &GameEvent) {
                 .or_else(|| target_player.map(Life))
                 .unwrap_or(Middle);
             c.tint = if *is_combat { FIRE } else { AMETHYST };
-            // A player hit also emits LifeChanged. Only one number per hit.
-            if target_permanent.is_some() {
-                c.text = format!("-{amount}");
-            }
+            c.text = format!("-{amount}");
             c.duration = 0.74;
         }
         LifeChanged { player, delta, .. } => {
@@ -336,7 +378,16 @@ pub(super) fn enqueue(app: &mut GameAppState, ev: &GameEvent) {
             }
             .unwrap_or_default();
             let mut lunge = |id, target: Option<u64>| {
-                let Some(p) = units.iter().find(|p| p.id == id) else {
+                let unit = units.iter().find(|p| p.id == id);
+                let attack = target.is_none().then(|| {
+                    // Public permanents also carry factions for summoned tokens.
+                    let faction = unit.and_then(|p| p.factions.first().copied());
+                    event_to_sfx(ev, faction)
+                });
+                let Some(p) = unit.filter(|_| !immediate) else {
+                    if let Some(key) = attack {
+                        app.pending_sfx.push(key.into());
+                    }
                     return;
                 };
                 // A declaration threatens the centre line. Only a resolved hit
@@ -348,6 +399,7 @@ pub(super) fn enqueue(app: &mut GameAppState, ev: &GameEvent) {
                     if target.is_some() { BLUE } else { GOLD },
                     1.04,
                 );
+                shot.sound = attack;
                 shot.face = (!p.card_id.is_empty()).then(|| p.card_id.clone());
                 let role = if target.is_some() {
                     "BLOCKING"
@@ -392,7 +444,8 @@ pub(super) fn player_hits(app: &mut GameAppState, hits: &[PlayerHit]) {
         let recipient = if hit.defender == me { "you" } else { "rival" };
         let label = format!("{} hit {recipient} for {}", hit.name, hit.amount);
         report.push(label.clone());
-        if app.reduced_motion {
+        if skip_motion(app) {
+            app.pending_sfx.push("damage_combat".into());
             continue;
         }
         let tint = if hit.defender == me { FIRE } else { MINT };
@@ -403,6 +456,7 @@ pub(super) fn player_hits(app: &mut GameAppState, hits: &[PlayerHit]) {
             tint,
             1.65,
         );
+        shot.sound = Some("damage_combat");
         shot.damage = Some(hit.amount);
         shot.face = (!hit.card_id.is_empty()).then(|| hit.card_id.clone());
         shot.text = label;
@@ -567,6 +621,7 @@ struct Moving {
     shot: Arc<Shot>,
     age: f32,
     part: Part,
+    sound: Option<&'static str>,
 }
 
 struct Shot {
@@ -696,9 +751,13 @@ fn score(
             pending.insert(0, attack);
         }
     }
-    for cue in pending {
+    for mut cue in pending {
+        let mut sound = cue.sound.take();
         if budget == 0 {
-            break;
+            if let Some(key) = sound {
+                app.pending_sfx.push(key.into());
+            }
+            continue;
         }
         let locate = |spot| {
             next.get(&spot)
@@ -737,6 +796,7 @@ fn score(
                     shot: shot.clone(),
                     age: -c.delay,
                     part,
+                    sound: sound.take(),
                 },
                 Node {
                     position_type: PositionType::Absolute,
@@ -869,10 +929,10 @@ fn trajectory(kind: Kind, a: Vec2, b: Vec2, t: f32, w: f32) -> Vec2 {
     match kind {
         Kind::CombatLunge => {
             // Lift the face, hold it long enough to identify it, then strike.
-            let f = if t < 0.44 {
+            let f = if t < LUNGE_START {
                 0.18 * smooth(t / 0.25)
             } else if t < hit {
-                0.18 + 0.82 * ((t - 0.44) / (hit - 0.44)).powi(2)
+                0.18 + 0.82 * ((t - LUNGE_START) / (hit - LUNGE_START)).powi(2)
             } else {
                 1. - smooth((t - hit) / (1. - hit))
             };
@@ -920,6 +980,19 @@ fn animate(
         &mut actors
     {
         moving.age += dt;
+        if moving.sound.is_some() && app.screen == AppScreen::Match {
+            let cue = &moving.shot.cue;
+            let trigger = if cue.kind == Kind::CombatLunge && cue.damage.is_none() {
+                LUNGE_START
+            } else {
+                contact(cue.kind)
+            };
+            if app.reduced_motion || moving.age >= cue.duration * trigger {
+                if let Some(key) = moving.sound.take() {
+                    app.pending_sfx.push(key.into());
+                }
+            }
+        }
         let shot = &moving.shot;
         let c = &shot.cue;
         if app.screen != AppScreen::Match || app.reduced_motion || moving.age >= c.duration {
@@ -1185,6 +1258,7 @@ mod tests {
         let mut app = GameAppState::new(DeviceFormFactor::Handheld, 360, 800);
         app.start_ai_match(MatchMode::QuickAi(Difficulty::Easy), None);
         app.match_mode = MatchMode::LanGuest;
+        app.pending_sfx.clear();
         app.reduced_motion = false;
         let old = PlayerView::from_state(app.match_state.as_ref().unwrap(), PlayerId::P1);
         let mut next = old.clone();
@@ -1217,11 +1291,14 @@ mod tests {
         assert_eq!(first.to, Spot::Life(PlayerId::P1));
         assert_eq!(first.face.as_ref(), Some(&next.player_hits[0].card_id));
         assert_eq!(first.text, "Vampire hit you for 3");
+        assert_eq!(first.sound, Some("damage_combat"));
+        assert!(app.pending_sfx.is_empty());
         assert!(app.cinema.combat[1].face.is_none());
         assert!(!app.cinema.pending.iter().any(|c| c.kind == Kind::LifePulse));
         app.lan.guest_view = Some(next.clone());
         guest_update(&mut app, &next);
         assert_eq!(app.cinema.combat.len(), 2);
+        assert!(app.pending_sfx.is_empty());
         app.cinema.clear();
         app.reduced_motion = true;
         app.combat_report.clear();
@@ -1230,6 +1307,55 @@ mod tests {
         assert!(app.combat_report.contains("Wolf hit you for 2"));
         assert!(!app.cinema.busy());
         assert!(app.cinema.combat.is_empty());
+        assert_eq!(app.pending_sfx, ["damage_combat", "damage_combat"]);
+    }
+
+    #[test]
+    fn a_lunge_plays_one_impact_at_contact_even_when_a_frame_skips_over_it() {
+        let mut state = GameAppState::new(DeviceFormFactor::Handheld, 360, 800);
+        state.start_ai_match(MatchMode::QuickAi(Difficulty::Easy), None);
+        state.pending_sfx.clear();
+        player_hits(
+            &mut state,
+            &[PlayerHit {
+                source: 7,
+                card_id: String::new(),
+                name: "Wolf".into(),
+                defender: PlayerId::P0,
+                amount: 2,
+            }],
+        );
+        let mut game = App::new();
+        game.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(100),
+            ))
+            .init_asset::<Image>()
+            .init_resource::<Art>()
+            .insert_resource(state);
+        install(&mut game);
+        game.update(); // Spawn the shot in Last.
+        for _ in 0..11 {
+            game.update();
+        }
+        // The contact occurs 1.122 seconds into the 1.65-second lunge.
+        assert!(game
+            .world()
+            .resource::<GameAppState>()
+            .pending_sfx
+            .is_empty());
+        game.update();
+        assert_eq!(
+            game.world().resource::<GameAppState>().pending_sfx,
+            ["damage_combat"]
+        );
+        for _ in 0..7 {
+            game.update();
+        }
+        assert_eq!(
+            game.world().resource::<GameAppState>().pending_sfx,
+            ["damage_combat"]
+        );
     }
 
     #[test]
