@@ -376,6 +376,8 @@ Function CheckMode
         ${If} ${Errors}
             !insertmacro Fail "Download Setup again to restore the missing uninstaller."
         ${EndIf}
+        ; Quit from .onInit otherwise reports cancellation after a successful handoff.
+        SetErrorLevel 0
         Quit
     ${EndIf}
 FunctionEnd
