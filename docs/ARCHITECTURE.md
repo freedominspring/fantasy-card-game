@@ -50,9 +50,10 @@
 - `validate_pairing_hello(host_version, msg)` gates incoming TCP pairing and emits `NetMessage::VersionMismatchRejected` before deck commitment or trade preparation.
 - `evaluate_discovered_peer(local, beacon)` classifies discovered peers into compatible or greyed-out rows with `version_label` for the lobby UI.
 
-## Graphical Client, Animations, Procedural Audio & Match Stats (`v0.5.0`)
+## Graphical client, animations, audio and match stats
 - **`fcg-core/src/stats.rs`:** Pure `MatchStats::compute` derives full post-match stats (including turn-by-turn `life_graph`, `cards_played_by_type`, `mvp_card`, XP/level-up, and booster-timer progress) directly from `GameState::log` and `GameState::event_history`.
-- **`fcg-client/src/anim.rs` & `audio.rs`:** Exhaustive `event_to_animation` and `event_to_sfx` functions cover every `GameEvent` variant (verified by `every_game_event_variant_has_animation_and_sfx`). `SfxBank` synthesizes PCM/WAV procedurally from `data/sfx.json` at runtime so zero audio binaries enter Git.
+- **`fcg-client/src/anim.rs` & `audio.rs`:** Exhaustive `event_to_animation` and `event_to_sfx` functions cover every `GameEvent` variant (verified by `every_game_event_variant_has_animation_and_sfx`). The client build script indexes `data/sfx/*.wav` by filename and embeds the files for offline playback on every platform. `SfxBank` looks up each clip and its gain in `data/sfx.json`. All masters use 24 kHz mono 16-bit PCM with a standard 44-byte WAV header. The masters were made from original OpenAI Sound effects, layered, edited and mixed for this game.
+- **Playback** runs in `app/mixer.rs` after the animation systems. An animation can hold a sound until contact. Reduced motion sends the same cue directly to the mixer. The mixer caches audio assets, starts up to three sounds per frame and keeps up to six voices active. A foreground hit lowers the volume of less important sounds. Playback speed variations never consume match randomness.
 - **`fcg-client/src/credits.rs` & `data/credits.json`:** Single editable credits & open-source attribution data file; opens `https://MelodiumHouse.com` in browser on Windows/Android and displays text-only on Android TV.
 - **`fcg-client/src/bin/fantasy-card-game.rs`:** Bevy 0.15 + `gilrs` binary (`--features gui`) supporting `--portrait`, `--tv`, and headless `--smoke-test`.
 

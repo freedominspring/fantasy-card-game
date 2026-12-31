@@ -241,6 +241,7 @@ fn apply(app: &mut GameAppState, action: DeckAction) -> Result<(), String> {
                 return Err("Choose a new card first.".into());
             }
             profile.swap_deck_card(&app.db, &old, &ui.swap_in)?;
+            app.pending_sfx.push("card_move".into());
             if profile.deck_count(&old) == 0 {
                 ui.locked_ids.remove(&old);
             }
@@ -261,6 +262,9 @@ fn apply(app: &mut GameAppState, action: DeckAction) -> Result<(), String> {
                 Vec::new()
             };
             let name = profile.create_deck(&app.db, cards)?;
+            if name.is_some() {
+                app.pending_sfx.push("shuffle".into());
+            }
             ui.reset_filters();
             ui.show_filters = false;
             ui.locked_ids.clear();
@@ -314,6 +318,7 @@ fn apply(app: &mut GameAppState, action: DeckAction) -> Result<(), String> {
             if prompt != P::Fill {
                 ui.locked_ids.clear();
             }
+            app.pending_sfx.push("shuffle".into());
             ui.panel = DeckPanel::Collection;
             ui.deck_only = true;
             ui.reset_filters();

@@ -70,7 +70,7 @@ patterns = (
     "art/package-lock.json", "art/SHA256SUMS", "crates/*/Cargo.toml", "crates/*/build.rs",
     "crates/*/src/**/*.rs", "crates/client/ui/*.ttf", "crates/client/ui/OFL-*.txt",
     "crates/client/ui/game.ico", "crates/client/ui/*.webp", "crates/client/ui/*.png", "data/cards.json",
-    "data/credits.json", "data/sfx.json", "docs/*.md", "scripts/*.sh", "scripts/*.ps1",
+    "data/credits.json", "data/sfx.json", "data/sfx/*.wav", "docs/*.md", "scripts/*.sh", "scripts/*.ps1",
     "scripts/*.mjs", "scripts/*.nsi",
 )
 sources = {p.relative_to(repo).as_posix() for pattern in patterns for p in repo.glob(pattern)}

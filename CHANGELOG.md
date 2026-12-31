@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.3] - 2026-12-31
+
+- Replaced the default synthesized effects with 48 original sounds, including separate attacks and casts for each faction, card handling, boosters and match results.
+- Timed swings and impacts to combat animations. Blocking plays a shield clash, and a hit that also changes life plays once. Reduced motion gives immediate audio feedback.
+- Gave attacks and rewards priority over repeated clicks and automatic passes. Mute stops sounds already playing.
+- Included the sound files in the optional Windows source archive. Update both devices to 0.8.3 for LAN play.
+
 ## [0.8.2] - 2026-12-31
 
 - Added a matching card emblem to Windows shortcuts, the game window, taskbar, setup wizard, Android launcher and Android TV. Android supports round, adaptive and themed icons.

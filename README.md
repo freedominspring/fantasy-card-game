@@ -6,7 +6,7 @@ An **offline-first, cross-platform (Windows & Android / Android TV) fantasy trad
 
 ## Animated table
 
-Version 0.8.2 uses Bevy to animate the hand, battlefield, spells, combat, pack reveals and match results. Rotate a phone during a match or resize the desktop window. Portrait and landscape use separate table paintings and the same live match.
+Version 0.8.3 uses Bevy to animate the hand, battlefield, spells, combat, pack reveals and match results. Rotate a phone during a match or resize the desktop window. Portrait and landscape use separate table paintings and the same live match.
 
 - Tap or click a hand card to play it. You can also drag it upward to play. Pull it sideways or downward to cancel.
 - Hold a hand card still for about half a second and release to inspect it. Keyboard and gamepad users can press I or Y on a focused card.
@@ -14,7 +14,13 @@ Version 0.8.2 uses Bevy to animate the hand, battlefield, spells, combat, pack r
 - **Auto on** skips a response when Pass is the only legal move. If the rival's turn pauses, check the centre strip for a block or reply. See [controls](docs/CONTROLS.md).
 - In **Settings**, choose **Motion · Reduced** to skip dramatic effects and show rewards immediately. Your profile remembers this setting.
 
-The menu, board and typefaces are embedded in the client. The [card pack](art/README.md) provides all 1,000 faces separately for local builds. The Windows and Android release packages include the pack.
+## Battle sounds
+
+Listen for cracking ice when Frost attacks, rushing flames from Ember and a metal clash when a defender blocks. Each faction has separate casting and attack effects. Strikes land in time with the animation. Reduced motion plays the sounds immediately.
+
+Use **Settings** to adjust **Master** and **Effects** volume or mute all effects. The client automatically lowers quieter details like card movement and passing priority during battle.
+
+The menu, board, typefaces and 48 sound effects are embedded in the client. The [card pack](art/README.md) provides all 1,000 faces separately for local builds. The Windows and Android release packages include the pack.
 
 ## Download
 Open [GitHub Releases](https://github.com/freedominspring/fantasy-card-game/releases) and choose the newest test build. Back up existing saves before updating.

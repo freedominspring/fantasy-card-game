@@ -1,121 +1,32 @@
-//! Procedural sfxr-style audio synthesizer and 100%-coverage `GameEvent` SFX router.
-//!
-//! All sound effects are synthesized from `data/sfx.json` (small text parameters) at
-//! runtime/first-run — zero binary audio files are committed to Git.
+//! Short, mastered one-shots shared by the Windows and Android clients.
 
 use fcg_core::card::Faction;
 use fcg_core::ux::GameEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::f32::consts::TAU;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WaveKind {
-    Sine,
-    Square,
-    Saw,
-    Triangle,
-    Noise,
-}
+static RECORDINGS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/sounds.rs"));
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SfxParams {
-    pub wave: WaveKind,
-    pub freq_start: f32,
-    pub freq_end: f32,
-    pub duration_ms: u32,
-    pub attack_ms: u32,
-    pub decay_ms: u32,
-    pub volume: f32,
-    pub vibrato_hz: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SfxBank {
     pub sample_rate: u32,
-    pub sounds: HashMap<String, SfxParams>,
+    pub sounds: HashMap<String, f32>,
 }
 
 impl SfxBank {
-    /// Load the built-in procedural SFX parameter bank from `data/sfx.json`.
     pub fn load_default() -> Self {
-        let raw = include_str!("../../../data/sfx.json");
-        serde_json::from_str(raw).expect("data/sfx.json must be valid JSON")
+        serde_json::from_str(include_str!("../../../data/sfx.json")).expect("sound mix")
     }
 
-    /// Synthesize mono 32-bit float PCM samples in `[-1.0, 1.0]` for `id`.
-    pub fn synthesize_pcm(&self, id: &str) -> Option<Vec<f32>> {
-        let p = self.sounds.get(id)?;
-        let sr = self.sample_rate as f32;
-        let total = ((p.duration_ms as f32 / 1000.0) * sr).max(1.0) as usize;
-        let attack_samples = ((p.attack_ms as f32 / 1000.0) * sr).max(1.0);
-        let mut phase = 0.0f32;
-        let mut noise_state = 0x1234_5678u32;
-        let mut out = Vec::with_capacity(total);
-
-        for i in 0..total {
-            let t = i as f32 / total as f32;
-            let time_s = i as f32 / sr;
-            let vibrato = if p.vibrato_hz > 0.0 {
-                1.0 + 0.04 * (TAU * p.vibrato_hz * time_s).sin()
-            } else {
-                1.0
-            };
-            let freq = (p.freq_start + (p.freq_end - p.freq_start) * t) * vibrato;
-            phase = (phase + freq / sr) % 1.0;
-
-            let raw_sample = match p.wave {
-                WaveKind::Sine => (TAU * phase).sin(),
-                WaveKind::Square => {
-                    if phase < 0.5 {
-                        1.0
-                    } else {
-                        -1.0
-                    }
-                }
-                WaveKind::Saw => 2.0 * phase - 1.0,
-                WaveKind::Triangle => 1.0 - 4.0 * (phase - 0.5).abs(),
-                WaveKind::Noise => {
-                    noise_state = noise_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    ((noise_state >> 9) as f32 / ((1u32 << 23) as f32)) * 2.0 - 1.0
-                }
-            };
-
-            let env = if (i as f32) < attack_samples {
-                i as f32 / attack_samples
-            } else {
-                (1.0 - t).max(0.0)
-            };
-
-            out.push((raw_sample * env * p.volume).clamp(-1.0, 1.0));
-        }
-
-        Some(out)
+    pub fn wav(&self, key: &str) -> Option<&'static [u8]> {
+        RECORDINGS
+            .binary_search_by_key(&key, |(name, _)| *name)
+            .ok()
+            .map(|i| RECORDINGS[i].1)
     }
 
-    /// Encode synthesized PCM into an in-memory 16-bit mono WAV buffer ready for playback or runtime caching.
-    pub fn synthesize_wav(&self, id: &str) -> Option<Vec<u8>> {
-        let pcm = self.synthesize_pcm(id)?;
-        let data_bytes = (pcm.len() * 2) as u32;
-        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-        wav.extend_from_slice(b"WAVE");
-        wav.extend_from_slice(b"fmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
-        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
-        wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
-        wav.extend_from_slice(&self.sample_rate.to_le_bytes());
-        wav.extend_from_slice(&(self.sample_rate * 2).to_le_bytes()); // Byte rate
-        wav.extend_from_slice(&2u16.to_le_bytes()); // Block align
-        wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_bytes.to_le_bytes());
-        for s in pcm {
-            let v = (s * i16::MAX as f32) as i16;
-            wav.extend_from_slice(&v.to_le_bytes());
-        }
-        Some(wav)
+    pub fn gain(&self, key: &str) -> f32 {
+        self.sounds.get(key).copied().unwrap_or(0.0)
     }
 }
 
@@ -179,7 +90,7 @@ fn faction_attack_sfx(faction: Option<Faction>) -> &'static str {
     }
 }
 
-/// Exhaustively map EVERY `GameEvent` variant to a procedural SFX key in `data/sfx.json`.
+/// Exhaustively map EVERY `GameEvent` variant to a sound key in `data/sfx.json`.
 /// Uses distinct per-faction flavors for casting and attacking.
 pub fn event_to_sfx(event: &GameEvent, faction: Option<Faction>) -> &'static str {
     match event {
@@ -228,10 +139,11 @@ pub fn event_to_sfx(event: &GameEvent, faction: Option<Faction>) -> &'static str
             attackers,
             blockers,
         } => {
-            if !attackers.is_empty() {
-                faction_attack_sfx(faction)
-            } else if !blockers.is_empty() {
+            // A block declaration repeats the original attacker list.
+            if !blockers.is_empty() {
                 "block"
+            } else if !attackers.is_empty() {
+                faction_attack_sfx(faction)
             } else {
                 "phase_change"
             }
@@ -243,5 +155,53 @@ pub fn event_to_sfx(event: &GameEvent, faction: Option<Faction>) -> &'static str
             Some(_) => "victory_fanfare",
             None => "draw_chime",
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn embedded_effects_are_unique_playable_and_mixed() {
+        let bank = SfxBank::load_default();
+        assert_eq!(bank.sample_rate, 24_000);
+        assert_eq!(bank.sounds.len(), 48);
+        assert_eq!(RECORDINGS.len(), bank.sounds.len());
+        assert!(bank.wav("unknown").is_none());
+        assert_eq!(bank.gain("unknown"), 0.0);
+
+        // All shipped masters use a canonical 44-byte PCM header, no metadata.
+        let mut unique = HashSet::new();
+        for key in bank.sounds.keys() {
+            let wav = bank.wav(key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(wav.len() > 44 && wav.len() % 2 == 0, "{key}");
+            let word = |i| u32::from_le_bytes(wav[i..i + 4].try_into().unwrap());
+            assert_eq!(&wav[..4], b"RIFF", "{key}");
+            assert_eq!(word(4) as usize + 8, wav.len(), "{key}");
+            assert_eq!(&wav[8..16], b"WAVEfmt ", "{key}");
+            assert_eq!(word(16), 16);
+            assert_eq!(&wav[20..24], &[1, 0, 1, 0], "expected mono PCM in {key}");
+            assert_eq!(word(24), bank.sample_rate, "{key}");
+            assert_eq!(word(28), bank.sample_rate * 2);
+            assert_eq!(&wav[32..36], &[2, 0, 16, 0], "expected 16-bit in {key}");
+            assert_eq!(&wav[36..40], b"data", "{key}");
+            assert_eq!(word(40) as usize + 44, wav.len(), "{key}");
+
+            let pcm = &wav[44..];
+            assert!(unique.insert(pcm), "duplicate audio for {key}");
+            assert!(pcm.ends_with(&[0, 0]), "abrupt ending in {key}");
+            let peak = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| i16::from_le_bytes(b).unsigned_abs())
+                .max()
+                .unwrap();
+            assert!((1024..32767).contains(&peak), "silent or clipped {key}");
+            let gain = bank.gain(key);
+            assert!(gain > 0.0 && gain <= 1.0, "invalid gain for {key}");
+        }
     }
 }

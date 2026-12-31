@@ -162,6 +162,92 @@ fn sync_guest(app: &mut App) {
     a.match_mode = MatchMode::LanGuest;
 }
 
+#[test]
+fn combat_sounds_follow_the_actual_attackers_and_blockers_even_without_motion() {
+    let mut game = harness();
+    start(&mut game, PlayerId::P0);
+    let orc = put(&mut game, "0001", PlayerId::P0);
+    let troll = put(&mut game, "0014", PlayerId::P0);
+    let defender = put(&mut game, "0002", PlayerId::P1);
+    let mut app = st(&mut game);
+    app.reduced_motion = true;
+    app.pending_sfx.clear();
+    app.match_state.as_mut().unwrap().events = vec![
+        GameEvent::CombatDeclared {
+            attackers: vec![orc, troll],
+            blockers: vec![],
+        },
+        GameEvent::CombatDeclared {
+            attackers: vec![orc, troll],
+            blockers: vec![(defender, orc)],
+        },
+    ];
+    app.drain_engine_events();
+    assert_eq!(app.pending_sfx, ["attack_ember", "attack_frost", "block"]);
+    assert!(!app.cinema.busy());
+}
+
+#[test]
+fn spell_damage_sounds_once_and_independent_life_loss_is_preserved() {
+    let mut game = harness();
+    start(&mut game, PlayerId::P0);
+    let mut app = st(&mut game);
+    app.reduced_motion = true;
+    app.pending_sfx.clear();
+    app.match_state.as_mut().unwrap().events = vec![
+        GameEvent::StackPushed {
+            controller: PlayerId::P0,
+            card_id: "0004".into(),
+        },
+        GameEvent::DamageDealt {
+            target_player: Some(PlayerId::P1),
+            target_permanent: None,
+            amount: 3,
+            is_combat: false,
+        },
+        GameEvent::LifeChanged {
+            player: PlayerId::P1,
+            delta: -3,
+            new_life: 17,
+        },
+        GameEvent::LifeChanged {
+            player: PlayerId::P0,
+            delta: -1,
+            new_life: 19,
+        },
+    ];
+    app.drain_engine_events();
+    assert_eq!(
+        app.pending_sfx,
+        ["cast_verdant", "damage_spell", "life_loss"]
+    );
+}
+
+#[test]
+fn opening_a_booster_plays_the_seal_once_and_only_on_success() {
+    let mut game = harness();
+    {
+        let mut app = st(&mut game);
+        app.profile.play_timer.pending_boosters = 1;
+        app.screen = AppScreen::BoosterOpening;
+    }
+    refresh(&mut game);
+    for _ in 0..2 {
+        let open = entity_for(&mut game, &UiAction::CrackBoosterPack);
+        pointer(&mut game, open);
+    }
+    let app = st(&mut game);
+    assert_eq!(app.booster_ui.last_opened_cards.len(), 14);
+    assert_eq!(
+        app.pending_sfx
+            .iter()
+            .filter(|s| *s == "booster_open")
+            .count(),
+        1
+    );
+    assert!(!app.pending_sfx.iter().any(|s| s == "victory_fanfare"));
+}
+
 fn android(code: u32) -> KeyCode {
     use bevy::input::keyboard::NativeKeyCode;
     KeyCode::Unidentified(NativeKeyCode::Android(code))
@@ -828,6 +914,22 @@ fn lan_duel_requires_acceptance_rejects_stale_actions_and_rewards_guest() {
     assert_eq!(stats.xp_earned, XpActivity::LocalMultiplayerWin.xp_amount());
     assert_eq!(guest.profile.progress.total_xp, stats.xp_earned as u64);
     assert!(guest.match_state.is_none());
+    assert_eq!(
+        guest
+            .pending_sfx
+            .iter()
+            .filter(|s| *s == "victory_fanfare")
+            .count(),
+        1
+    );
+    assert_eq!(
+        host.pending_sfx
+            .iter()
+            .filter(|s| *s == "defeat_sting")
+            .count(),
+        1
+    );
+    assert!(!host.pending_sfx.iter().any(|s| s == "victory_fanfare"));
 }
 
 #[test]
@@ -869,6 +971,15 @@ fn lan_trade_simultaneous_confirm_and_replay_protection() {
             .any(|c| &c.serial == sent));
         assert_eq!(player.profile.trade_ledger.entries.len(), 1);
         assert_eq!(player.profile.trade_ledger.entries[0].trade_id, id);
+        assert_eq!(
+            player
+                .pending_sfx
+                .iter()
+                .filter(|s| *s == "trade_complete")
+                .count(),
+            1
+        );
+        assert!(!player.pending_sfx.iter().any(|s| s == "victory_fanfare"));
     }
 
     host.open_trade();
