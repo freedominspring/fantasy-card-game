@@ -4,6 +4,7 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [0.8.2] - 2026-12-31
 
+- Added a matching card emblem to Windows shortcuts, the game window, taskbar, setup wizard, Android launcher and Android TV. Android supports round, adaptive and themed icons.
 - Added a Windows setup wizard with in-place upgrades, offline repair, feature changes, uninstall and separate desktop and Start menu options.
 - Added a second installation with its own profile, shortcuts, maintenance tools and Windows registration. Removing either copy keeps both sets of saves.
 - Setup can install a ZIP of the matching source code. Extract it outside the game folder before editing.
